@@ -342,7 +342,7 @@ class ArvinHd :
                 key = PREF_PASSWORD_KEY,
                 default = "",
                 title = "HepDrama account: password (signs in)",
-                summary = "Type your password and tap OK to sign in with the email above. The password is used once and never stored.",
+                summary = "Type your password, then press Enter/Done on the keyboard or confirm the dialog to sign in with the email above. The password is used once and never stored.",
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
                 // Returning false keeps the password out of the saved settings; confirming the dialog is what signs in.
                 onChange = { _, value ->

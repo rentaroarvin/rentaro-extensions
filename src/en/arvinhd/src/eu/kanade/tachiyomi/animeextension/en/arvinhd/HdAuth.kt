@@ -37,7 +37,7 @@ internal data class MeDto(val user: JsonElement? = null)
  * the 2026-11-03 analysis was already gone two days later), so it is read from the site's own scripts
  * instead of being written down here.
  *
- * Every sign-in is one request the user asked for by confirming the password dialog. A refusal is reported
+ * Every sign-in is one request the user asked for by pressing Enter/Done or confirming the password dialog. A refusal is reported
  * and never retried, because the site counts failed attempts and locks out. The single exception is the
  * server saying it does not know the action at all, which means nothing ran and the credentials were not
  * looked at, so the action is looked up again and the request is sent once more. The password is used for
@@ -51,10 +51,14 @@ internal data class MeDto(val user: JsonElement? = null)
  * or unlock endpoints.
  */
 internal class HdAuth(
-    private val client: OkHttpClient,
+    client: OkHttpClient,
     private val baseUrl: String,
     private val headers: Headers,
 ) {
+
+    // Never replay a password attempt after an ambiguous connection failure.
+    // Keep the host's shared cookies, cache and Cloudflare handling.
+    private val client = client.newBuilder().retryOnConnectionFailure(false).build()
 
     internal sealed interface Step {
         data class Done(val result: ActionResult) : Step
@@ -128,6 +132,7 @@ internal class HdAuth(
                 when {
                     isChallenge(response, text) -> Step.Challenge
                     response.header("x-nextjs-action-not-found") != null -> Step.ActionMissing
+                    !response.isSuccessful -> Step.Failed("HepDrama refused the sign-in request (HTTP ${response.code}).")
                     else -> parseActionResult(text)?.let { Step.Done(it) }
                         ?: Step.Failed("HepDrama answered (HTTP ${response.code}) in a form this app does not recognise, so the sign-in was not confirmed.")
                 }
@@ -138,26 +143,50 @@ internal class HdAuth(
     }
 
     private fun interpret(result: ActionResult): AuthResult = when {
-        result.ok -> confirmSession()
         result.fieldErrors.isNotEmpty() -> AuthResult(false, result.fieldErrors.distinct().joinToString(" ") { describe(it) })
         result.error != null -> AuthResult(false, describe(result.error))
+        result.ok -> confirmSession()
         else -> AuthResult(false, "HepDrama did not sign you in.")
     }
 
     /** The action said ok; the session is the proof. */
     private fun confirmSession(): AuthResult {
-        val me = fetchMe() ?: return AuthResult(false, "HepDrama accepted the sign-in, but the session could not be checked. Tap “check status”.")
-        val user = me.user as? JsonObject
-            ?: return AuthResult(false, "HepDrama accepted the sign-in, but this app has no session yet. Try again, or tap “check status”.")
-        return AuthResult(true, "Signed in to HepDrama.${unverifiedNote(user)}")
+        val session = status()
+        return if (session.ok) {
+            session
+        } else {
+            AuthResult(
+                false,
+                "HepDrama accepted the sign-in, but it was not confirmed. ${session.message} " +
+                    "Tap “check status” before trying again.",
+            )
+        }
     }
 
     /** Whether the cookie jar currently holds a HepDrama session with a user on it. */
     fun status(): AuthResult {
-        val me = fetchMe() ?: return AuthResult(false, "Could not reach HepDrama to check the session.")
-        val user = me.user as? JsonObject
-            ?: return AuthResult(false, "Not signed in. Browsing and the free episodes still work.")
-        return AuthResult(true, "Signed in.${unverifiedNote(user)}")
+        val request = Request.Builder()
+            .url("$baseUrl/api/me")
+            .headers(headers.newBuilder().set("Accept", "application/json").build())
+            .cacheControl(NO_ACCOUNT_CACHE)
+            .build()
+        return try {
+            client.newCall(request).execute().use { response ->
+                val text = response.body.string()
+                if (isChallenge(response, text)) return AuthResult(false, CHALLENGE_MESSAGE)
+                if (!response.isSuccessful) {
+                    return AuthResult(false, "HepDrama could not check the session (HTTP ${response.code}).")
+                }
+                val me = json.decodeFromString<MeDto>(text)
+                val user = (me.user as? JsonObject)?.takeIf { it.isNotEmpty() }
+                    ?: return AuthResult(false, "Not signed in. Browsing and the free episodes still work.")
+                AuthResult(true, "Signed in to HepDrama.${unverifiedNote(user)}")
+            }
+        } catch (e: IOException) {
+            AuthResult(false, "Could not reach HepDrama to check the session (${e.message ?: "network error"}).")
+        } catch (e: IllegalArgumentException) {
+            AuthResult(false, "HepDrama returned an unrecognised session response. Sign-in could not be checked.")
+        }
     }
 
     /**
@@ -168,22 +197,6 @@ internal class HdAuth(
         " HepDrama says this email is not verified yet: open the site, enter the six-digit code it emails you, then check status."
     } else {
         ""
-    }
-
-    private fun fetchMe(): MeDto? = try {
-        val request = Request.Builder()
-            .url("$baseUrl/api/me")
-            .headers(headers.newBuilder().set("Accept", "application/json").build())
-            .cacheControl(CacheControl.FORCE_NETWORK)
-            .build()
-        client.newCall(request).execute().use { response ->
-            val text = response.body.string()
-            if (!response.isSuccessful || isChallenge(response, text)) null else json.decodeFromString<MeDto>(text)
-        }
-    } catch (e: IOException) {
-        null
-    } catch (e: IllegalArgumentException) {
-        null
     }
 
     /**
@@ -216,26 +229,30 @@ internal class HdAuth(
     // ============================ Finding the action ============================
 
     private fun actionId(refresh: Boolean): String? {
-        if (!refresh) loginAction?.let { return it }
-        return discoverLoginAction()?.also { loginAction = it }
+        if (refresh) loginAction = null else loginAction?.let { return it }
+        return discoverLoginAction(refresh)?.also { loginAction = it }
     }
 
     /**
      * Reads the sign-in action's name from the site's scripts: the page lists its script files, and the one
      * that holds the login form declares `createServerReference("<hash>", ..., "loginAction")`.
      */
-    private fun discoverLoginAction(): String? {
-        val page = fetchText("$baseUrl$NEXT_PATH") ?: return null
+    private fun discoverLoginAction(refresh: Boolean): String? {
+        // The page names the current build. A missing action must not be looked
+        // up again in a cached copy of the old page or its scripts.
+        val page = fetchText("$baseUrl$NEXT_PATH", refresh = true) ?: return null
         val scripts = SCRIPT_REGEX.findAll(page).map { it.value }.distinct().take(MAX_SCRIPTS)
         for (path in scripts) {
-            val script = fetchText(baseUrl + path) ?: continue
+            val script = fetchText(baseUrl + path, refresh) ?: continue
             findLoginAction(script)?.let { return it }
         }
         return null
     }
 
-    private fun fetchText(url: String): String? {
-        val request = Request.Builder().url(url).headers(headers).build()
+    private fun fetchText(url: String, refresh: Boolean): String? {
+        val request = Request.Builder().url(url).headers(headers)
+            .apply { if (refresh) cacheControl(NO_ACCOUNT_CACHE) }
+            .build()
         return client.newCall(request).execute().use { response ->
             val text = response.body.string()
             if (isChallenge(response, text)) throw ChallengeException()
@@ -254,6 +271,7 @@ internal class HdAuth(
         private const val NEXT_PATH = "/en"
         private const val ARGUMENTS = "[{},\"\$K1\"]"
         private const val MAX_SCRIPTS = 25
+        private val NO_ACCOUNT_CACHE = CacheControl.Builder().noCache().noStore().build()
 
         private val EMAIL_REGEX = Regex("""^[^\s@]+@[^\s@]+\.[^\s@]+$""")
         private val SCRIPT_REGEX = Regex("""/_next/static/chunks/[A-Za-z0-9_.~-]+\.js""")

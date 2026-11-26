@@ -1,7 +1,7 @@
 ext {
     extName = 'Arvin-HD'
     extClass = '.ArvinHd'
-    extVersionCode = 3
+    extVersionCode = 4
     isNsfw = false
 }
 
@@ -16,8 +16,16 @@ android {
     }
 }
 
+// Cookie/cache transport tests need OkHttp's JVM resources, not Android assets.
+configurations.configureEach {
+    if (name.contains("UnitTest")) {
+        exclude group: "com.squareup.okhttp3", module: "okhttp-android"
+    }
+}
+
 dependencies {
     implementation(project(':lib:playlistutils'))
     testImplementation libs.bundles.common
     testImplementation libs.junit
+    testImplementation "com.squareup.okhttp3:okhttp-jvm:${libs.okhttp.get().version}"
 }

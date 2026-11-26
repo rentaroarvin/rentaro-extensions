@@ -368,7 +368,7 @@ class ArvinHp :
                 key = PREF_CODE_KEY,
                 default = "",
                 title = "HotPlot account: enter sign-in code",
-                summary = "Type the six digits from the email and tap OK. The code is never stored.",
+                summary = "Type the six digits from the email, then press Enter/Done on the keyboard or confirm the dialog. The code is never stored.",
                 inputType = InputType.TYPE_CLASS_NUMBER,
                 validate = { it.length <= CODE_LENGTH && it.all(Char::isDigit) },
                 validationMessage = { "Six digits only." },
@@ -410,10 +410,12 @@ class ArvinHp :
     private fun sendCode() {
         val email = preferences.email.trim()
         if (!EMAIL_REGEX.matches(email)) return toast("Set your email address first.")
-        val wait = RESEND_SECONDS - (System.currentTimeMillis() - lastCodeRequestAt) / MILLIS
-        if (wait > 0) return toast("HotPlot allows another code in $wait seconds.")
         // The wait only starts once HotPlot has accepted the request, so a failed send can be retried at once.
-        runAccountAction({ auth.requestCode(email) }) { lastCodeRequestAt = System.currentTimeMillis() }
+        // Check it while busy is held, so two rapid taps cannot race the timestamp update.
+        runAccountAction({
+            val wait = RESEND_SECONDS - (System.currentTimeMillis() - lastCodeRequestAt) / MILLIS
+            if (wait > 0) AuthResult(false, "HotPlot allows another code in $wait seconds.") else auth.requestCode(email)
+        }) { lastCodeRequestAt = System.currentTimeMillis() }
     }
 
     private fun verifyCode(code: String) {
@@ -438,13 +440,12 @@ class ArvinHp :
         if (!busy.compareAndSet(false, true)) return toast("Still working on the last request.")
         Thread {
             val result = try {
-                call()
+                call().also { if (it.ok) onSuccess() }
             } catch (e: IOException) {
                 AuthResult(false, "Could not reach HotPlot (${e.message ?: "network error"}).")
             } finally {
                 busy.set(false)
             }
-            if (result.ok) onSuccess()
             toast(result.message, long = true)
         }.start()
     }

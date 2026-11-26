@@ -102,6 +102,13 @@ class HdAuthTest {
         assertNull(HdAuth.findLoginAction("var x=1;"))
     }
 
+    @Test
+    fun `the current public sign-in script still identifies only the login action`() {
+        // Public reference declarations checked on 2026-11-26; not a source-level action ID.
+        val current = """let h=(0,m.createServerReference)("60fbec380de5f2656a7c0afe9d56b6075a0c42e109",m.callServer,void 0,m.findSourceMapURL,"loginAction"),p=(0,m.createServerReference)("60d9be78fbe9b90b7e1cb7faaa1d7031832303a0db",m.callServer,void 0,m.findSourceMapURL,"registerAction")"""
+        assertEquals("60fbec380de5f2656a7c0afe9d56b6075a0c42e109", HdAuth.findLoginAction(current))
+    }
+
     // ============================== the request ==============================
 
     private fun signInFake(loginReply: String, me: String): Fake = Fake { request ->
@@ -146,7 +153,7 @@ class HdAuthTest {
 
         val result = auth(signInFake("1:{\"ok\":true}\n", anonymous)).signIn("me@example.com", "password1")
         assertFalse(result.ok)
-        assertTrue(result.message, result.message.contains("no session"))
+        assertTrue(result.message, result.message.contains("not confirmed"))
     }
 
     @Test
@@ -202,6 +209,15 @@ class HdAuthTest {
         // The site answered for real on the second try, so its verdict is what the user sees.
         assertEquals("Incorrect email or password.", result.message)
         assertEquals(listOf(oldHash, newHash), fake.posts().map { it.headers["Next-Action"] })
+        assertTrue(
+            "Redeployment recovery must bypass a cached script.",
+            fake.sent.last { it.url.endsWith("0avz3iabta7pc.js") }.headers["Cache-Control"].orEmpty().contains("no-store"),
+        )
+        assertTrue(
+            "The page must always name the current build.",
+            fake.sent.filter { it.method == "GET" && it.url.endsWith("/en") }
+                .all { it.headers["Cache-Control"].orEmpty().contains("no-store") },
+        )
     }
 
     @Test
@@ -273,5 +289,82 @@ class HdAuthTest {
         val signedIn = Fake { request -> respond(request, member, type = "application/json") }
         assertTrue(auth(signedIn).status().ok)
         assertEquals("https://hepdrama.com/api/me", signedIn.sent.single().url)
+        val cache = signedIn.sent.single().headers["Cache-Control"].orEmpty()
+        assertTrue(cache, cache.contains("no-cache") && cache.contains("no-store"))
+    }
+
+    @Test
+    fun `a security check during session confirmation is shown without another password attempt`() {
+        val fake = Fake { request ->
+            when {
+                request.method == "POST" -> respond(request, "1:{\"ok\":true}\n", type = "text/x-component")
+                request.url.encodedPath == "/en" -> respond(request, home)
+                request.url.encodedPath.endsWith("0avz3iabta7pc.js") -> respond(request, script(newHash))
+                request.url.encodedPath == "/api/me" -> respond(request, "<title>Just a moment...</title>", code = 403)
+                else -> respond(request, "var x=1;")
+            }
+        }
+
+        val result = auth(fake).signIn("me@example.com", "password1")
+
+        assertFalse(result.ok)
+        assertTrue(result.message, result.message.contains(HdAuth.CHALLENGE_MESSAGE))
+        assertEquals(1, fake.posts().size)
+    }
+
+    @Test
+    fun `a challenged status check preserves the WebView instruction`() {
+        val fake = Fake { request ->
+            respond(request, "challenge", code = 403, headers = mapOf("cf-mitigated" to "challenge"))
+        }
+        val result = auth(fake).status()
+        assertFalse(result.ok)
+        assertEquals(HdAuth.CHALLENGE_MESSAGE, result.message)
+    }
+
+    @Test
+    fun `HTTP errors cannot become successful logins even with a success-shaped body`() {
+        val fake = Fake { request ->
+            when {
+                request.method == "POST" -> respond(request, "1:{\"ok\":true}\n", code = 503)
+                request.url.encodedPath == "/en" -> respond(request, home)
+                request.url.encodedPath.endsWith("0avz3iabta7pc.js") -> respond(request, script(newHash))
+                else -> respond(request, "var x=1;")
+            }
+        }
+
+        val result = auth(fake).signIn("me@example.com", "password1")
+
+        assertFalse(result.ok)
+        assertTrue(result.message, result.message.contains("503"))
+        assertEquals(1, fake.posts().size)
+        assertTrue(fake.sent.none { it.url.endsWith("/api/me") })
+    }
+
+    @Test
+    fun `an explicit action error takes precedence over a conflicting ok flag`() {
+        val fake = signInFake("1:{\"ok\":true,\"error\":\"badCredentials\"}\n", member)
+        val result = auth(fake).signIn("me@example.com", "password1")
+
+        assertFalse(result.ok)
+        assertEquals("Incorrect email or password.", result.message)
+        assertEquals(1, fake.posts().size)
+        assertTrue(fake.sent.none { it.url.endsWith("/api/me") })
+    }
+
+    @Test
+    fun `malformed and empty user values are never signed-in sessions`() {
+        listOf("not json", "{}", """{"user":null}""", """{"user":false}""", """{"user":{}}""").forEach { body ->
+            val fake = Fake { request -> respond(request, body, type = "application/json") }
+            assertFalse(body, auth(fake).status().ok)
+        }
+    }
+
+    @Test
+    fun `session server errors report their HTTP status`() {
+        val fake = Fake { request -> respond(request, "unavailable", code = 503) }
+        val result = auth(fake).status()
+        assertFalse(result.ok)
+        assertTrue(result.message, result.message.contains("503"))
     }
 }

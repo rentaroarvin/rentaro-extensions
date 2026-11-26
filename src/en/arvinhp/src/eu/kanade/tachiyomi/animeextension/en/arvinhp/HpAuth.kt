@@ -1,17 +1,16 @@
 package eu.kanade.tachiyomi.animeextension.en.arvinhp
 
-import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.network.POST
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonRequestBody
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import okhttp3.CacheControl
 import okhttp3.Cookie
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.Response
 import java.io.IOException
@@ -32,10 +31,14 @@ internal data class AuthResult(val ok: Boolean, val message: String)
  * at the coin, ad or unlock endpoints.
  */
 internal class HpAuth(
-    private val client: OkHttpClient,
+    client: OkHttpClient,
     private val baseUrl: String,
     private val apiHeaders: Headers,
 ) {
+
+    // An OTP attempt must not be replayed after an ambiguous connection failure.
+    // The derived client still shares the host's cookie jar and challenge handling.
+    private val client = client.newBuilder().retryOnConnectionFailure(false).build()
 
     private sealed interface Reply {
         data class Ok(val body: String) : Reply
@@ -46,11 +49,13 @@ internal class HpAuth(
 
     /** Asks Hotplot to email a six-digit code to [email]. */
     fun requestCode(email: String): AuthResult {
-        val body = OtpRequestDto(email = email, locale = LOCALE).toJsonRequestBody()
+        val address = email.trim()
+        if (!EMAIL_REGEX.matches(address)) return AuthResult(false, "Set a valid email address first.")
+        val body = OtpRequestDto(email = address, locale = LOCALE).toJsonRequestBody()
         return when (val reply = send("api/v1/auth/email-otp", body)) {
             is Reply.Ok -> AuthResult(
                 true,
-                "Code sent to $email. Enter it under “Enter sign-in code”. Hotplot lets you ask again after 60 seconds.",
+                "Code sent to $address. Enter it under “Enter sign-in code”. Hotplot lets you ask again after 60 seconds.",
             )
             else -> failure(reply)
         }
@@ -58,30 +63,48 @@ internal class HpAuth(
 
     /** Sends the code the user read from their inbox. Succeeds only when the site then reports a signed-in user. */
     fun verifyCode(email: String, code: String, acceptedTerms: Boolean): AuthResult {
+        val address = email.trim()
+        val otp = code.trim()
+        if (!EMAIL_REGEX.matches(address)) return AuthResult(false, "Set a valid email address first.")
         // The site refuses a sign-in without this, and it has to be the user's own choice. It is never assumed.
         if (!acceptedTerms) {
             return AuthResult(false, "Turn on “I accept Hotplot's Terms and Privacy Policy” first. Hotplot requires it to sign in.")
         }
-        if (!CODE_REGEX.matches(code)) return AuthResult(false, "The code is six digits.")
+        if (!CODE_REGEX.matches(otp)) return AuthResult(false, "The code is six digits.")
 
-        val body = OtpVerifyDto(email = email, code = code, acceptTerms = true, termsVersion = TERMS_VERSION).toJsonRequestBody()
+        val body = OtpVerifyDto(email = address, code = otp, acceptTerms = true, termsVersion = TERMS_VERSION).toJsonRequestBody()
         val reply = send("api/v1/auth/email-otp/verify", body)
         if (reply !is Reply.Ok) return failure(reply)
 
         // A 200 from the verify call is not the proof; a populated user on the session is.
-        return if (isSignedIn()) {
+        val session = status()
+        return if (session.ok) {
             AuthResult(true, "Signed in to Hotplot.")
         } else {
             AuthResult(
                 false,
-                "Hotplot accepted the code, but this app has no session yet. Open the site once in WebView, pass its check, then ask for a new code.",
+                "Hotplot accepted the code, but sign-in was not confirmed. ${session.message} " +
+                    "Tap “check status” before asking for another code.",
             )
         }
     }
 
     /** Whether the cookie jar currently holds a Hotplot session with a user on it. */
     fun status(): AuthResult {
-        val session = fetchSession() ?: return AuthResult(false, "Could not reach Hotplot to check the session.")
+        // A cached anonymous session can otherwise make a successful verification
+        // look like a failed login. The site's own client uses cache: "no-store".
+        val request = Request.Builder()
+            .url("$baseUrl/api/v1/session")
+            .headers(apiHeaders)
+            .cacheControl(CacheControl.Builder().noCache().noStore().build())
+            .build()
+        val reply = send(request)
+        if (reply !is Reply.Ok) return failure(reply)
+        val session = try {
+            reply.body.parseAs<SessionResponseDto>().data
+        } catch (e: IllegalArgumentException) {
+            null
+        } ?: return AuthResult(false, "Hotplot returned an unrecognised session response. Sign-in could not be checked.")
         return when {
             session.kicked == true -> AuthResult(false, "Hotplot says this account was signed in on another device. Sign in again here.")
             hasUser(session) -> AuthResult(true, "Signed in.")
@@ -89,20 +112,7 @@ internal class HpAuth(
         }
     }
 
-    private fun isSignedIn(): Boolean = fetchSession()?.let(::hasUser) == true
-
-    private fun hasUser(session: SessionDto) = session.user != null && session.user !is JsonNull
-
-    private fun fetchSession(): SessionDto? = try {
-        client.newCall(GET("$baseUrl/api/v1/session", apiHeaders)).execute().use { response ->
-            val text = response.body.string()
-            if (!response.isSuccessful || isChallenge(response, text)) null else text.parseAs<SessionResponseDto>().data
-        }
-    } catch (e: IOException) {
-        null
-    } catch (e: IllegalArgumentException) {
-        null
-    }
+    private fun hasUser(session: SessionDto) = (session.user as? JsonObject)?.isNotEmpty() == true
 
     /**
      * Forgets the Hotplot session on this device by expiring its cookies. Cloudflare's own cookies are left
@@ -132,19 +142,25 @@ internal class HpAuth(
         .build()
 
     private fun send(path: String, body: RequestBody): Reply {
-        val request = POST("$baseUrl/$path", apiHeaders.newBuilder().set("Origin", baseUrl).build(), body)
-        return try {
-            client.newCall(request).execute().use { response ->
-                val text = response.body.string()
-                when {
-                    isChallenge(response, text) -> Reply.Challenge
-                    response.isSuccessful -> Reply.Ok(text)
-                    else -> Reply.Rejected(response.code, errorCode(text))
-                }
+        val request = Request.Builder()
+            .url("$baseUrl/$path")
+            .headers(apiHeaders.newBuilder().set("Origin", baseUrl).build())
+            .post(body)
+            .build()
+        return send(request)
+    }
+
+    private fun send(request: Request): Reply = try {
+        client.newCall(request).execute().use { response ->
+            val text = response.body.string()
+            when {
+                isChallenge(response, text) -> Reply.Challenge
+                response.isSuccessful -> Reply.Ok(text)
+                else -> Reply.Rejected(response.code, errorCode(text))
             }
-        } catch (e: IOException) {
-            Reply.Offline(e.message)
         }
+    } catch (e: IOException) {
+        Reply.Offline(e.message)
     }
 
     private fun errorCode(text: String): String? = try {
@@ -180,7 +196,8 @@ internal class HpAuth(
         const val LOCALE = "en-US"
         const val CHALLENGE_MESSAGE = "Hotplot is asking for a Cloudflare check. Open the site once in WebView, pass it, and retry."
         private const val TERMS_VERSION = "current"
-        private val CODE_REGEX = Regex("""\d{6}""")
+        private val CODE_REGEX = Regex("""[0-9]{6}""")
+        private val EMAIL_REGEX = Regex("""^[^\s@]+@[^\s@]+\.[^\s@]+$""")
 
         fun isChallenge(response: Response, body: String): Boolean = response.header("cf-mitigated") == "challenge" ||
             body.contains("<title>Just a moment", ignoreCase = true)
