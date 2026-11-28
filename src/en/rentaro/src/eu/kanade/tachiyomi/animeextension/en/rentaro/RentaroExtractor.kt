@@ -18,7 +18,6 @@ import keiyoushi.utils.parallelMapNotNull
 import keiyoushi.utils.parseAs
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.last
@@ -28,7 +27,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -37,7 +35,6 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
-import okhttp3.CacheControl
 import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -47,14 +44,12 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
-import okio.ByteString.Companion.decodeBase64
 import org.jsoup.Jsoup
 import java.io.File
 import java.io.IOException
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.text.Normalizer
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
@@ -177,7 +172,6 @@ class RentaroExtractor(
         val screenscapeEnabled = SCREENSCAPE_NAME in enabledServers
         val kissEnabled = KISS_NAME in enabledServers
         val kotoEnabled = KOTO_NAME in enabledServers
-        val haruEnabled = HARU_NAME in enabledServers
         val fluxEnabled = FLUX_NAME in enabledServers
         val soraEnabled = SORA_NAME in enabledServers
         val akiEnabled = AKI_NAME in enabledServers
@@ -187,7 +181,7 @@ class RentaroExtractor(
         // one emission so the host can tell "none found" from "still working".
         if (!vidLinkEnabled && !nexusEnabled && !cineJoyEnabled &&
             !cineFlixEnabled && !vidFastEnabled && !screenscapeEnabled && !kissEnabled &&
-            !kotoEnabled && !haruEnabled && !fluxEnabled && !soraEnabled && !akiEnabled && !ishiEnabled
+            !kotoEnabled && !fluxEnabled && !soraEnabled && !akiEnabled && !ishiEnabled
         ) {
             send(emptyList())
             return@channelFlow
@@ -332,19 +326,6 @@ class RentaroExtractor(
                 } else {
                     try {
                         kotoVideos(tmdbId, title, year, seasonId, episodeId, isMovie, subLimit)
-                    } catch (_: IOException) {
-                        emptyList()
-                    }
-                }
-            },
-            // Videasy and VidSrc.to share one player; it takes several requests to reach a stream, so it
-            // runs alongside the others rather than in front of them.
-            {
-                if (!haruEnabled) {
-                    emptyList()
-                } else {
-                    try {
-                        haruVideos(tmdbId, seasonId, episodeId, isMovie, subLimit)
                     } catch (_: IOException) {
                         emptyList()
                     }
@@ -2139,253 +2120,6 @@ class RentaroExtractor(
         return if (height >= 2160) "4K" else "${height}p"
     }
 
-    // =================== Videasy / VidSrc.to (Haru) backend ===================
-
-    private fun haruHeaders(referer: String): Headers = headers.newBuilder()
-        .set("Accept", "*/*")
-        .set("Referer", referer)
-        .build()
-
-    private class HaruToken(val value: String, val expiresAt: Long)
-
-    /**
-     * Stream-host tokens by host. The JWT lives four hours and names only its issuer, times and the
-     * requester's address range, not a title. Its host answers `/generate.php` once, then refuses with
-     * 429 for about ten seconds (measured on two hosts: polled every 1 to 2 seconds the next request
-     * to get through came 10.4 seconds later, so refusals do not extend it). Opening the same episode
-     * again is therefore served from here rather than asking again. Kept for far less than its life,
-     * since a phone that changes network changes the address range the token names.
-     */
-    private val haruTokens = ConcurrentHashMap<String, HaruToken>()
-
-    /**
-     * VidSrc.to currently frames vidsrc.sh, which resolves its signed upstream player URL.
-     * The older entry domains remain fallbacks, but a successful entry response is not enough:
-     * its landing page or player can still be expired, missing, or unavailable.
-     *
-     *  1. `vs_src.php` names the player page, on a host that changes.
-     *  2. That page's `window.CFG` names the real player, whose `window.CONFIG` carries the stream API
-     *     and a single-use `apiToken` bound to the requester's address.
-     *  3. The API answers with the stream list sealed (see [VidSrcCipher]) plus the module that opens it.
-     *  4. The list holds one HLS stream three times (identical renditions, bandwidths and content id,
-     *     on one host) and that host hands out a JWT at `/generate.php`, to be sent as `?token=`.
-     *
-     * The page also holds a Cloudflare Turnstile gate that its own script says is for addresses it
-     * flags. That gate is never solved here; a verification error is reported for the selected
-     * hoster without cancelling other backend results.
-     */
-    private suspend fun haruVideos(
-        tmdbId: String,
-        seasonId: String,
-        episodeId: String,
-        isMovie: Boolean,
-        subLimit: Int,
-    ): List<Video> {
-        val query = if (isMovie) "type=movie&id=$tmdbId" else "type=tv&id=$tmdbId&season=$seasonId&episode=$episodeId"
-        val embedPath = if (isMovie) "/embed/movie/$tmdbId/" else "/embed/tv/$tmdbId/$seasonId/$episodeId/"
-        for (origin in HARU_ORIGINS) {
-            val videos = try {
-                haruVideosForOrigin(origin, query, embedPath, seasonId, episodeId, isMovie, subLimit)
-            } catch (_: HttpException) {
-                emptyList()
-            } catch (_: IOException) {
-                emptyList()
-            } catch (_: SerializationException) {
-                emptyList()
-            }
-            if (videos.isNotEmpty()) return videos
-        }
-        return emptyList()
-    }
-
-    private suspend fun haruVideosForOrigin(
-        entryOrigin: String,
-        query: String,
-        embedPath: String,
-        seasonId: String,
-        episodeId: String,
-        isMovie: Boolean,
-        subLimit: Int,
-    ): List<Video> {
-        val nested = haruEntry(entryOrigin, query, embedPath) ?: return emptyList()
-        val playerOrigin = "${nested.scheme}://${nested.host}"
-
-        val landing = protectedResponse(
-            GET(nested.toString(), haruHeaders("$entryOrigin/"), HARU_NO_CACHE),
-            HARU_NAME,
-        ).bodyString()
-        val playerPath = HARU_CFG_REGEX.find(landing)?.groupValues?.get(1)?.parseAs<HaruLandingDto>()?.playerUrl
-            ?: return emptyList()
-        val playerUrl = nested.resolve(playerPath) ?: return emptyList()
-
-        val page = protectedResponse(
-            GET(playerUrl.toString(), haruHeaders("$playerOrigin/"), HARU_NO_CACHE),
-            HARU_NAME,
-        ).bodyString()
-        val player = HARU_CONFIG_REGEX.find(page)?.groupValues?.get(1)?.parseAs<HaruPlayerDto>() ?: return emptyList()
-        if (player.requiresVerification) {
-            throw ProviderVerificationRequired(
-                "$HARU_NAME requires interactive verification on its upstream player. " +
-                    "A browser challenge cannot be solved by the native extractor; try another Rentaro server.",
-            )
-        }
-        if (player.rateLimited) return emptyList()
-        val apiToken = player.apiToken?.takeIf { it.isNotBlank() } ?: return emptyList()
-        // A film names its stream request; an episode gives the base and the site adds the numbers.
-        val baseApi = (if (isMovie) player.api else player.streamBase?.let { "$it&season=$seasonId&episode=$episodeId&stream_urls" })
-            ?.toHttpUrlOrNull() ?: return emptyList()
-        // Query metaApi first to pick up any pool host (`stream_urls_api_host`), matching player.js.
-        val meta = haruMeta(player.metaApi, playerOrigin)
-        val api = haruPoolApiUrl(baseApi, meta?.data?.streamUrlsApiHost)
-
-        val stream = client.newCall(
-            GET(
-                api.newBuilder().addQueryParameter("api_token", apiToken).build().toString(),
-                haruHeaders("$playerOrigin/"),
-                HARU_NO_CACHE,
-            ),
-        ).awaitSuccess().parseAs<HaruStreamDto>()
-        val urls = haruStreamUrls(stream, playerOrigin)
-        if (urls.isEmpty()) return emptyList()
-
-        val subtitles = haruSubtitles(stream, subLimit).ifEmpty {
-            meta?.let { haruSubtitles(it, subLimit) }.orEmpty()
-        }
-        // The browser sends the player's origin as Referer on every request to the stream host, and the
-        // segments answer 403 to a Referer naming anything else.
-        val streamHeaders = headers.newBuilder()
-            .set("Referer", "$playerOrigin/")
-            .set("Origin", playerOrigin)
-            .build()
-        for (url in urls.distinctBy { it.toHttpUrlOrNull()?.host }) {
-            val rows = haruStream(url, streamHeaders, apiToken, subtitles)
-            if (rows.isNotEmpty()) return rows
-        }
-        // None opened. The token names the requester's address range, so one minted before the phone
-        // changed network is refused now; forget them so the next request mints again.
-        urls.mapNotNull { it.toHttpUrlOrNull()?.host }.forEach(haruTokens::remove)
-        return emptyList()
-    }
-
-    /** Optional metadata response carrying `stream_urls_api_host` and fallback subtitles. */
-    private suspend fun haruMeta(metaApi: String?, playerOrigin: String): HaruStreamDto? {
-        val metaUrl = metaApi?.toHttpUrlOrNull() ?: return null
-        return try {
-            client.newCall(GET(metaUrl.toString(), haruHeaders("$playerOrigin/"), HARU_NO_CACHE))
-                .awaitSuccess()
-                .parseAs<HaruStreamDto>()
-        } catch (_: HttpException) {
-            null
-        } catch (_: IOException) {
-            null
-        } catch (_: SerializationException) {
-            null
-        }
-    }
-
-    /** Swaps only the host/port of [baseApi] to [poolHost] when advertised by metadata. */
-    private fun haruPoolApiUrl(baseApi: HttpUrl, poolHost: String?): HttpUrl {
-        val host = poolHost?.trim()?.takeIf { it.isNotEmpty() } ?: return baseApi
-        return runCatching {
-            val parsed = "https://$host".toHttpUrl()
-            baseApi.newBuilder()
-                .host(parsed.host)
-                .port(parsed.port)
-                .build()
-        }.getOrDefault(baseApi)
-    }
-
-    /** The player page `vs_src.php` names, or null when [origin] does not answer for the title. */
-    private suspend fun haruEntry(origin: String, query: String, embedPath: String): HttpUrl? = try {
-        protectedResponse(
-            GET("$origin/vs_src.php?$query", haruHeaders("$origin$embedPath"), HARU_NO_CACHE),
-            HARU_NAME,
-        )
-            .parseAs<HaruEntryDto>().src?.toHttpUrlOrNull()
-    } catch (_: HttpException) {
-        null
-    } catch (_: IOException) {
-        null
-    } catch (_: SerializationException) {
-        null
-    }
-
-    /** The stream URLs of [stream]: opened with the module the reply names, or plain when it is not sealed. */
-    private suspend fun haruStreamUrls(stream: HaruStreamDto, playerOrigin: String): List<String> {
-        val urls = when (val listed = stream.data?.streamUrls) {
-            is JsonArray -> listed.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
-            is JsonPrimitive -> {
-                if (!listed.isString) return emptyList()
-                val wasm = stream.vs?.wasmUrl?.let { module ->
-                    client.newCall(GET(module, haruHeaders("$playerOrigin/"), HARU_NO_CACHE))
-                        .awaitSuccess()
-                        .use { it.body.bytes() }
-                } ?: stream.vs?.wasm?.decodeBase64()?.toByteArray()
-                    ?: return emptyList()
-                VidSrcCipher.open(listed.content, wasm)
-            }
-            else -> emptyList()
-        }
-        return urls.filter { it.startsWith("http") }
-    }
-
-    private fun haruSubtitles(stream: HaruStreamDto, subLimit: Int): List<Track> {
-        if (subLimit <= 0) return emptyList()
-        return stream.defaultSubs.orEmpty()
-            .filter { it.url?.startsWith("http") == true }
-            .sortedByDescending { it.lang?.startsWith("English", ignoreCase = true) == true }
-            .take(subLimit)
-            .map { Track(it.url!!, it.lang?.takeIf { lang -> lang.isNotBlank() } ?: "Unknown") }
-    }
-
-    /** One mirror's rows. Prefers `/pli/<P>` for static `/pl/<P>` routes so tokens are server-stamped. */
-    private suspend fun haruStream(url: String, streamHeaders: Headers, apiToken: String, subtitles: List<Track>): List<Video> {
-        val stream = url.toHttpUrlOrNull() ?: return emptyList()
-        val token = haruToken(stream, streamHeaders, apiToken) ?: return emptyList()
-        val stamped = HARU_STATIC_PL_REGEX.takeIf { it.containsMatchIn(url) }
-            ?.let { HARU_STATIC_PL_PREFIX_REGEX.replaceFirst(url, "/pli/$1").toHttpUrlOrNull() }
-        for (candidate in listOfNotNull(stamped, stream)) {
-            val master = candidate.newBuilder().addQueryParameter("token", token).build().toString()
-            val rows = hlsRows(master, streamHeaders, subtitles) { height -> haruLabel(height, subtitles.size) }
-            if (rows.isNotEmpty()) return rows
-        }
-        return emptyList()
-    }
-
-    private suspend fun haruToken(stream: HttpUrl, streamHeaders: Headers, apiToken: String): String? {
-        // The reply is the JWT itself, as plain text. A 429 is the throttle, waited out in steps that
-        // together cover its ten seconds. The cache is looked at again each time because a request
-        // made at the same moment for the same host may have filled it meanwhile.
-        val tokenUrl = "${stream.scheme}://${stream.host}/generate.php".toHttpUrl()
-            .newBuilder()
-            .addQueryParameter("api_token", apiToken)
-            .build()
-            .toString()
-        for (attempt in 0 until HARU_TOKEN_ATTEMPTS) {
-            if (attempt > 0) delay(HARU_TOKEN_RETRY_MS)
-            val now = System.currentTimeMillis()
-            haruTokens[stream.host]?.takeIf { it.expiresAt > now }?.let { return it.value }
-            val (code, body) = try {
-                client.newCall(GET(tokenUrl, streamHeaders, HARU_NO_CACHE)).await()
-                    .use { it.code to it.body.string().trim() }
-            } catch (_: IOException) {
-                return null
-            }
-            if (code == THROTTLED) continue
-            if (code !in 200..299 || !HARU_TOKEN_REGEX.matches(body)) return null
-            haruTokens[stream.host] = HaruToken(body, now + HARU_TOKEN_TTL_MS)
-            return body
-        }
-        return null
-    }
-
-    private fun haruLabel(height: String, subCount: Int): String = listOfNotNull(
-        HARU_NAME,
-        height,
-        "HLS",
-        "$subCount subs".takeIf { subCount > 0 },
-    ).joinToString(" · ")
-
     // ==================== ZxcStream (Flux) backend =====================
 
     /** What the current VidStuck player sends when embedded by ZxcStream. */
@@ -4062,31 +3796,6 @@ class RentaroExtractor(
         /** Characters the site's search does not match on, such as the brackets of "【OSHI NO KO】". */
         private val KOTO_QUERY_NOISE_REGEX = Regex("""[^\p{L}\p{N}\s':.,!?&-]""")
 
-        // Prefer the current first-party entry shown by VidSrc.to's own embed. Retain the old
-        // aliases for recovery, with failover covering the whole chain, not just vs_src.php.
-        private const val HARU_NAME = "Haru"
-        private val HARU_ORIGINS = listOf("https://vidsrc.sh", "https://player.videasy.ws", "https://vsembed.ru")
-
-        /** Entry signatures and API tokens are short-lived or single-use; never cache them. */
-        private val HARU_NO_CACHE = CacheControl.Builder().noCache().noStore().build()
-
-        /** The two `window.` objects the player pages inline; the second holds the stream request. */
-        private val HARU_CFG_REGEX = Regex("""window\.CFG\s*=\s*(\{.*?\})\s*;\s*</script>""", RegexOption.DOT_MATCHES_ALL)
-        private val HARU_CONFIG_REGEX = Regex("""window\.CONFIG\s*=\s*(\{.*?\})\s*;\s*</script>""", RegexOption.DOT_MATCHES_ALL)
-
-        /** What `/generate.php` answers with: a JWT. Anything else, an error page included, is not one. */
-        private val HARU_TOKEN_REGEX = Regex("""[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+""")
-        private const val HARU_TOKEN_TTL_MS = 20 * 60 * 1000L
-
-        /** Static tokenless master playlists (`/pl/<P>`) whose native-HLS equivalent is `/pli/<P>`. */
-        private val HARU_STATIC_PL_REGEX = Regex("""/pl/[A-Za-z0-9_-]{40,160}(?:/master\.m3u8)?/?(?:$|\?|#)""")
-        private val HARU_STATIC_PL_PREFIX_REGEX = Regex("""/pl/([A-Za-z0-9_-]{40,160})""")
-
-        /** Tries at `/generate.php`, three seconds apart: the throttle it answers with lasts about ten. */
-        private const val HARU_TOKEN_ATTEMPTS = 4
-        private const val HARU_TOKEN_RETRY_MS = 3_000L
-        private const val THROTTLED = 429
-
         // ZxcStream's current main player, as advertised by zxcstream.com's watch page.
         private const val FLUX_NAME = "Flux"
         private const val FLUX_ORIGIN = "https://vidstuck.cc"
@@ -4641,7 +4350,6 @@ class RentaroExtractor(
             SCREENSCAPE_NAME,
             KISS_NAME,
             KOTO_NAME,
-            HARU_NAME,
             FLUX_NAME,
             SORA_NAME,
             AKI_NAME,
@@ -4659,13 +4367,12 @@ class RentaroExtractor(
         val UNAVAILABLE_SERVERS: Set<String> = emptySet()
 
         /** Interactive-player and transport-dependent providers remain opt-in. */
-        val EXPERIMENTAL_SERVERS: Set<String> = setOf(HARU_NAME)
+        val EXPERIMENTAL_SERVERS: Set<String> = emptySet()
 
         val DEFAULT_SERVERS: Set<String> = SERVER_DISPLAY_NAMES.toSet() - UNAVAILABLE_SERVERS - EXPERIMENTAL_SERVERS
 
         fun serverStatusNote(displayName: String): String? = when (displayName) {
             CINEFLIX_NAME, SCREENSCAPE_NAME -> "browser verification may be required"
-            HARU_NAME -> "interactive player verification required"
             else -> null
         }
 
@@ -4679,7 +4386,6 @@ class RentaroExtractor(
             SCREENSCAPE_NAME -> "Multi-Lang"
             KISS_NAME -> "Original"
             KOTO_NAME -> "Sub/Dub"
-            HARU_NAME -> "Original"
             FLUX_NAME -> "Original"
             SORA_NAME -> "Original"
             AKI_NAME -> "Original"
