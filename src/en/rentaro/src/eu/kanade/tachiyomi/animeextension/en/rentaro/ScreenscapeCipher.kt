@@ -142,6 +142,34 @@ internal object ScreenscapeCipher {
         val raw = Base64.decode(encoded, Base64.DEFAULT)
         if (raw.size < 16 || String(raw, 0, 8, Charsets.US_ASCII) != "Salted__") return null
         val salt = raw.copyOfRange(8, 16)
+        val derived = cryptoJsKey(passphrase, salt)
+
+        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding").apply {
+            init(
+                Cipher.DECRYPT_MODE,
+                SecretKeySpec(derived.copyOfRange(0, 32), "AES"),
+                IvParameterSpec(derived.copyOfRange(32, 48)),
+            )
+        }
+        return String(cipher.doFinal(raw, 16, raw.size - 16), Charsets.UTF_8)
+    }
+
+    /** CryptoJS `AES.encrypt(plaintext, passphrase)`, as used by ZxcStream's token request. */
+    fun cryptoJsEncrypt(plaintext: String, passphrase: String): String {
+        val salt = ByteArray(8).also(random::nextBytes)
+        val derived = cryptoJsKey(passphrase, salt)
+        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding").apply {
+            init(
+                Cipher.ENCRYPT_MODE,
+                SecretKeySpec(derived.copyOfRange(0, 32), "AES"),
+                IvParameterSpec(derived.copyOfRange(32, 48)),
+            )
+        }
+        val framed = "Salted__".toByteArray(Charsets.US_ASCII) + salt + cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+        return Base64.encodeToString(framed, Base64.NO_WRAP)
+    }
+
+    private fun cryptoJsKey(passphrase: String, salt: ByteArray): ByteArray {
         val password = passphrase.toByteArray(Charsets.UTF_8)
 
         var derived = ByteArray(0)
@@ -156,14 +184,7 @@ internal object ScreenscapeCipher {
             derived += block
         }
 
-        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding").apply {
-            init(
-                Cipher.DECRYPT_MODE,
-                SecretKeySpec(derived.copyOfRange(0, 32), "AES"),
-                IvParameterSpec(derived.copyOfRange(32, 48)),
-            )
-        }
-        return String(cipher.doFinal(raw, 16, raw.size - 16), Charsets.UTF_8)
+        return derived
     }
 
     private fun signedId(payload: String, key: String): String = base64Url(payload) + "." + hmacHex(payload, key).take(ID_SIGNATURE_LENGTH)

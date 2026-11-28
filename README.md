@@ -45,6 +45,11 @@ the index repository.
 | Arvin-HP | en |
 | Arvin-DF | en |
 
+### Arvin short-form naming
+
+The **`Arvin-` prefix** identifies portrait short-drama providers. Keep it in both
+the extension's `extName` and the source's `name` when adding another provider.
+
 ## Progressive stream resolution
 
 Stream providers can differ widely in response time. Returning only one finished
@@ -66,8 +71,7 @@ provider has finished, and the picker fills in as more results are published.
 This is **opt-in and detected with `is`**, exactly as `ConfigurableAnimeSource`
 already is. A host that does not know the interface keeps calling
 `getVideoList`, which returns the flow's terminal emission — the same list, in
-the same order. Support currently exists in
-[WatchBox](https://github.com/nicartjay/watchbox) 4.12.0 and later.
+the same order.
 
 The interface is declared in `lib/hostapi` because `aniyomi-extensions-lib` does
 not ship it. That module is consumed with `compileOnly`, so the class is

@@ -65,7 +65,9 @@ class Rentaro :
     override val lang = "en"
     override val supportsLatest = true
 
-    private val extractor by lazy { RentaroExtractor(client, headers) }
+    // Older compatible hosts still keep a separate Cloudflare-aware client.
+    @Suppress("DEPRECATION")
+    private val extractor by lazy { RentaroExtractor(client, headers, challengeClient = { network.cloudflareClient }) }
 
     // ============================== Popular ===============================
     override fun popularAnimeRequest(page: Int): Request = GET(tabUrl(preferences.popularListPref, PREF_POPULAR_DEFAULT, page))
@@ -655,7 +657,6 @@ class Rentaro :
             qualityPref = preferences.qualityPref,
             enabledNexusProviders = preferences.enabledNexusProviders,
             enabledCineJoyServers = preferences.enabledCineJoyServers,
-            enabledVidLoveProviders = preferences.enabledVidLoveProviders,
             enabledScreenscapeLanguages = preferences.enabledScreenscapeLanguages,
             enabledScreenscapeServers = preferences.enabledScreenscapeServers,
         )
@@ -694,10 +695,6 @@ class Rentaro :
         PREF_CINEJOY_SERVERS_KEY,
         RentaroExtractor.CINEJOY_SERVER_DEFAULT,
     )
-    private val SharedPreferences.enabledVidLoveProviders: Set<String> by preferences.delegate(
-        PREF_VIDLOVE_PROVIDERS_KEY,
-        RentaroExtractor.VIDLOVE_PROVIDER_DEFAULT,
-    )
     private val SharedPreferences.enabledScreenscapeServers: Set<String> by preferences.delegate(
         PREF_SCREENSCAPE_SERVERS_KEY,
         RentaroExtractor.SCREENSCAPE_SERVER_DEFAULT,
@@ -712,6 +709,16 @@ class Rentaro :
         // metadata host and player origin are both fixed now.
         if (contains(PREF_DOMAIN_KEY)) {
             edit().remove(PREF_DOMAIN_KEY).apply()
+        }
+
+        // Retired server settings are no longer displayed or queried. Their names are
+        // pruned from the enabled-server selection below.
+        if (contains("pref_vidlove_providers") || contains("pref_optin_yoru") || contains("pref_optin_pulse")) {
+            edit()
+                .remove("pref_vidlove_providers")
+                .remove("pref_optin_yoru")
+                .remove("pref_optin_pulse")
+                .apply()
         }
 
         // Drop server names removed from the catalog; restore defaults
@@ -763,9 +770,20 @@ class Rentaro :
             }.apply()
         }
 
-        // Wave now has exactly one usable server (Bravo), so its old nested selection is no
-        // longer a setting. Remove the stale value and migration marker; playback always uses
-        // Bravo whenever Wave itself is enabled.
+        // The November catalogue replaced Lisbon, Solara and Athens. Keep current manual
+        // selections, including an intentionally empty one, and replace only retired choices.
+        if (!getBoolean(PREF_CINEJOY_CATALOGUE_20261127_KEY, false)) {
+            val selected = getStringSet(PREF_CINEJOY_SERVERS_KEY, null)
+            edit().apply {
+                if (selected != null) {
+                    putStringSet(PREF_CINEJOY_SERVERS_KEY, RentaroExtractor.migrateCineJoyServers(selected))
+                }
+                putBoolean(PREF_CINEJOY_CATALOGUE_20261127_KEY, true)
+            }.apply()
+        }
+
+        // Wave's old nested selector is no longer a setting. The resolver owns its mirror
+        // selection, so clear the obsolete value and its migration marker.
         if (contains(PREF_VIDFAST_SERVERS_KEY) || contains(PREF_VIDFAST_SERVERS_RESET_KEY)) {
             edit().apply {
                 remove(PREF_VIDFAST_SERVERS_KEY)
@@ -781,14 +799,9 @@ class Rentaro :
                 PREF_NEXUS_PROVIDERS_KEY,
                 RentaroExtractor.NEXUS_PROVIDER_DEFAULT,
             ).orEmpty() - RentaroExtractor.NEXUS_NO_SOURCE_PROVIDERS
-            val yoru = getStringSet(
-                PREF_VIDLOVE_PROVIDERS_KEY,
-                RentaroExtractor.VIDLOVE_PROVIDER_DEFAULT,
-            ).orEmpty() - RentaroExtractor.VIDLOVE_NO_SOURCE_PROVIDERS
 
             edit().apply {
                 putStringSet(PREF_NEXUS_PROVIDERS_KEY, art)
-                putStringSet(PREF_VIDLOVE_PROVIDERS_KEY, yoru)
                 putBoolean(PREF_NO_SOURCE_PROVIDERS_PRUNED_KEY, true)
             }.apply()
         }
@@ -831,13 +844,6 @@ class Rentaro :
                     putStringSet(
                         PREF_CINEJOY_SERVERS_KEY,
                         pruned.ifEmpty { RentaroExtractor.CINEJOY_SERVER_DEFAULT },
-                    )
-                }
-                getStringSet(PREF_VIDLOVE_PROVIDERS_KEY, null)?.let { stored ->
-                    val pruned = stored - RentaroExtractor.VIDLOVE_NO_SOURCE_PROVIDERS
-                    putStringSet(
-                        PREF_VIDLOVE_PROVIDERS_KEY,
-                        pruned.ifEmpty { RentaroExtractor.VIDLOVE_PROVIDER_DEFAULT },
                     )
                 }
                 putBoolean(PREF_NON_PLAYING_PRUNED_KEY, true)
@@ -920,16 +926,12 @@ class Rentaro :
             key = PREF_SERVERS_KEY,
             title = "Enabled Servers",
             entries = RentaroExtractor.SERVER_DISPLAY_NAMES.map { name ->
-                val suffix = if (name in RentaroExtractor.EXPERIMENTAL_SERVERS) {
-                    " - experimental"
-                } else {
-                    ""
-                }
+                val suffix = RentaroExtractor.serverStatusNote(name)?.let { " - $it" }.orEmpty()
                 "$name (${RentaroExtractor.audioLabelFor(name)})$suffix"
             },
             entryValues = RentaroExtractor.SERVER_DISPLAY_NAMES,
             default = PREF_SERVERS_DEFAULT,
-            summary = "Select servers to enable. Languages shown per server.",
+            summary = "Select servers to enable. Unavailable and experimental servers are off by default; browser verification may still be required.",
         )
 
         // Art fans out to its backend's own scrapers, each a separate upstream
@@ -956,18 +958,6 @@ class Rentaro :
             summary = "Which upstream servers Jay queries. Each is a separate " +
                 "request, so enabling every one slows the video list. Only " +
                 "applies when Jay is enabled above.",
-        )
-
-        // VidLove exposes seven independent source providers. Keep them selectable because
-        // coverage differs by title and every enabled provider is a separate API request.
-        screen.addSetPreference(
-            key = PREF_VIDLOVE_PROVIDERS_KEY,
-            title = "Yoru Providers",
-            entries = RentaroExtractor.vidLoveProviderEntries(),
-            entryValues = RentaroExtractor.vidLoveProviderValues(),
-            default = RentaroExtractor.VIDLOVE_PROVIDER_DEFAULT,
-            summary = "Which VidLove providers Yoru queries. Providers marked \"no video when " +
-                "tested\" are off by default. Only applies when Yoru is enabled above.",
         )
 
         // Sun fans out to Screenscape's own servers, one request each, so they are selectable
@@ -1120,17 +1110,14 @@ class Rentaro :
         private const val PREF_SUB_LIMIT_DEFAULT = "25"
 
         private const val PREF_SERVERS_KEY = "pref_servers_v2"
-        private val PREF_SERVERS_DEFAULT =
-            setOf("Orion", "Art", "Jay", "Dave", "Wave", "Yoru", "Sun", "Kiss", "Koto", "Pulse", "Haru", "Flux", "Sora", "Aki", "Ishi")
+        private val PREF_SERVERS_DEFAULT = RentaroExtractor.DEFAULT_SERVERS
 
         private const val PREF_NEXUS_PROVIDERS_KEY = "pref_nexus_providers"
 
         private const val PREF_CINEJOY_SERVERS_KEY = "pref_cinejoy_servers"
 
-        /** Legacy Wave sub-setting, removed now that Bravo is the only usable choice. */
+        /** Legacy Wave sub-setting; mirror selection now belongs to the resolver. */
         private const val PREF_VIDFAST_SERVERS_KEY = "pref_vidfast_servers"
-
-        private const val PREF_VIDLOVE_PROVIDERS_KEY = "pref_vidlove_providers"
 
         private const val PREF_SCREENSCAPE_LANGUAGES_KEY = "pref_screenscape_languages"
 
@@ -1148,6 +1135,9 @@ class Rentaro :
 
         /** One-shot migration to the current wing.st CineJoy provider list. */
         private const val PREF_CINEJOY_SERVERS_RESET_KEY = "pref_cinejoy_servers_wing_v1"
+
+        /** Prune the retired wing.st servers and opt their users into the verified replacements. */
+        private const val PREF_CINEJOY_CATALOGUE_20261127_KEY = "pref_cinejoy_catalogue_20261127"
 
         /** One-shot swap of the dead Art MbBlast for Multi-blue in stored selections. */
         private const val PREF_NEXUS_MBBLAST_SWAP_KEY = "pref_nexus_mbblast_to_bdxs_v1"
@@ -1194,16 +1184,12 @@ class Rentaro :
             "pref_optin_dave" to setOf("Dave"),
             // VidFast shipped as "Wave" in v32, on the same one-shot basis.
             "pref_optin_wave" to setOf("Wave"),
-            // VidLove shipped as "Yoru" in v40, on the same one-shot basis.
-            "pref_optin_yoru" to setOf("Yoru"),
             // Screenscape shipped as "Sun" in v49, on the same one-shot basis.
             "pref_optin_sun" to setOf("Sun"),
             // KissKH shipped as "Kiss" in v57, on the same one-shot basis.
             "pref_optin_kiss" to setOf("Kiss"),
             // Anikoto shipped as "Koto" in v59, on the same one-shot basis.
             "pref_optin_koto" to setOf("Koto"),
-            // VidSrc.pm shipped as "Pulse" in v60, on the same one-shot basis.
-            "pref_optin_pulse" to setOf("Pulse"),
             // Videasy and VidSrc.to shipped as "Haru" in v61, on the same one-shot basis.
             "pref_optin_haru" to setOf("Haru"),
             // ZxcStream shipped as "Flux" in v62, on the same one-shot basis.
@@ -1214,17 +1200,19 @@ class Rentaro :
             "pref_optin_aki" to setOf("Aki"),
             // Vidrock shipped as "Ishi" in v65, on the same one-shot basis.
             "pref_optin_ishi" to setOf("Ishi"),
+            // Restore Dave and Sun once after v16.4 withdrew them. Later manual opt-outs
+            // remain untouched because this marker is persisted with the enabled set.
+            "pref_optin_dave_sun_default_20261127" to setOf("Dave", "Sun"),
+            // The current VidStuck integration restores Flux; opt it back in once.
+            "pref_optin_flux_vidstuck_20261128" to setOf("Flux"),
+            // Native VidFast v3 handshake restores Wave and segment validation restores Aki.
+            "pref_optin_wave_aki_20261128" to setOf("Wave", "Aki"),
         )
 
-        /**
-         * Servers withdrawn from the defaults, keyed by a one-shot marker.
-         *
-         * Orion (VidLink) resolves sources correctly but the returned files do
-         * not play, so it is no longer enabled out of the box. v6 and v7 had
-         * force-enabled it, and pruning cannot undo that because the name is
-         * still valid, so it is switched off once here. Anyone who wants to
-         * keep testing it can re-enable it and will not be overridden again.
-         */
-        private val WITHDRAWN_SERVERS_OPT_OUT = emptyList<Pair<String, Set<String>>>()
+        /** Remove known failures once; a later deliberate manual opt-in is preserved. */
+        private val WITHDRAWN_SERVERS_OPT_OUT = listOf(
+            "pref_unavailable_servers_20261127" to
+                (RentaroExtractor.UNAVAILABLE_SERVERS + RentaroExtractor.EXPERIMENTAL_SERVERS),
+        )
     }
 }

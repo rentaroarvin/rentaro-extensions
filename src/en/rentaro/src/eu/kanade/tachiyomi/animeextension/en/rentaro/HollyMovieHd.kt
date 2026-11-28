@@ -32,13 +32,14 @@ import kotlin.math.abs
 /** HollyMovieHD's public WordPress catalogue and GoodStream playback chain, exposed as Aki. */
 internal class HollyMovieHd(
     private val client: OkHttpClient,
-    headers: Headers,
+    private val browserHeaders: Headers,
+    private val challengeClient: () -> OkHttpClient = { client },
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
     // Identify the native extension honestly instead of advertising a browser that cannot run
     // the site's JavaScript. Its public API accepts this client without a challenge exchange.
-    private val headers = headers.newBuilder().set("User-Agent", USER_AGENT).build()
+    private val headers = browserHeaders.newBuilder().set("User-Agent", USER_AGENT).build()
 
     suspend fun streams(
         title: String,
@@ -70,7 +71,7 @@ internal class HollyMovieHd(
             .sortedBy { !it.lang.startsWith("English", true) }
             .take(subLimit.coerceAtLeast(0))
 
-        return result.iframes.orEmpty().values
+        return iframeUrls(result.iframes)
             .mapNotNull { it.toHttpUrlOrNull() }
             .filter { it.host == GOODSTREAM_HOST || it.host.endsWith(".$GOODSTREAM_HOST") }
             .distinct()
@@ -177,6 +178,8 @@ internal class HollyMovieHd(
         val result = response(POST(url.toString(), ajaxHeaders(url), form), requireSuccess = true)
             .use { json.decodeFromString<AkiSourcesDto>(it.body.string()) }
         if (!result.success) return emptyList()
+        // These signed playlist routes require the full embed Referer, including its opaque
+        // query. Replacing it with the bare origin makes an otherwise valid stream return 403.
         val streamHeaders = headers.newBuilder()
             .set("Accept", "*/*")
             .set("Origin", url.resolve("/")!!.toString().removeSuffix("/"))
@@ -204,7 +207,24 @@ internal class HollyMovieHd(
     private suspend fun response(request: Request, requireSuccess: Boolean = false): Response {
         var retries = 0
         while (true) {
-            val response = client.newCall(request).await()
+            var response = client.newCall(request).await()
+            if (isCloudflareChallenge(response)) {
+                val cfClient = challengeClient()
+                if (cfClient !== client) {
+                    response.close()
+                    val cfRequest = request.newBuilder().apply {
+                        browserHeaders["User-Agent"]?.let { header("User-Agent", it) }
+                    }.build()
+                    response = cfClient.newCall(cfRequest).await()
+                }
+                if (isCloudflareChallenge(response)) {
+                    response.close()
+                    throw ProviderVerificationRequired(
+                        "Aki (${request.url.host}) requires browser verification. " +
+                            "Its protected API is not currently accessible; choose another Rentaro server.",
+                    )
+                }
+            }
             if (response.code == 429 && retries < MAX_THROTTLE_RETRIES) {
                 val after = response.header("Retry-After")
                 val wait = after?.toLongOrNull()?.takeIf { it >= 0 }?.let { seconds ->
@@ -229,6 +249,21 @@ internal class HollyMovieHd(
             }
             return response
         }
+    }
+
+    private fun isCloudflareChallenge(response: Response): Boolean {
+        if (response.code != 403 && response.code != 503) return false
+        if (response.header("cf-mitigated") == "challenge") return true
+        val body = runCatching { response.peekBody(4096).string() }.getOrDefault("")
+        return body.contains("challenges.cloudflare.com", true) ||
+            body.contains("Just a moment", true) ||
+            body.contains("Attention Required! | Cloudflare", true)
+    }
+
+    private fun iframeUrls(value: JsonElement?): List<String> = when (value) {
+        is JsonObject -> value.values.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+        is JsonArray -> value.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+        else -> emptyList()
     }
 
     private fun subtitleTracks(value: JsonElement?): List<Track> = when (value) {

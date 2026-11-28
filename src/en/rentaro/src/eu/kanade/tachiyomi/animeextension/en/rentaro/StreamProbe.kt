@@ -25,7 +25,7 @@ internal object StreamProbe {
 
     class Resolution(val width: Int, val height: Int) : Result
 
-    /** The stream answered an error status or its host no longer exists. */
+    /** An error status, missing host, or an HTML/still-image placeholder instead of media. */
     data object Gone : Result
 
     /** The stream could not be read in time or its format was not recognised. */
@@ -45,6 +45,7 @@ internal object StreamProbe {
             is Body -> first.bytes
             is Failed -> return if (first.gone) Gone else Unknown
         }
+        if (isNonMedia(bytes)) return Gone
         return when {
             bytes.startsWithText("#EXTM3U") -> hls(client, url, headers, String(bytes, Charsets.UTF_8))
             isMatroska(bytes) -> matroska(bytes)
@@ -102,7 +103,11 @@ internal object StreamProbe {
         // An fMP4 playlist names its init segment, which holds the track header.
         HLS_MAP_REGEX.find(playlist)?.groupValues?.get(1)?.let { init ->
             val initUrl = base.resolve(init)?.toString() ?: return null
-            val bytes = (fetch(client, initUrl, headers, null, READ_LIMIT) as? Body)?.bytes ?: return null
+            val bytes = when (val fetched = fetch(client, initUrl, headers, null, READ_LIMIT)) {
+                is Body -> fetched.bytes
+                is Failed -> return if (fetched.gone) Gone else null
+            }
+            if (isNonMedia(bytes)) return Gone
             return mp4Boxes(bytes)
         }
 
@@ -113,8 +118,25 @@ internal object StreamProbe {
             is Body -> fetched.bytes
             is Failed -> return if (fetched.gone) Gone else null
         }
+        if (isNonMedia(bytes)) return Gone
         return if (isMp4(bytes)) mp4Boxes(bytes) else transportStream(bytes)
     }
+
+    /**
+     * Some CDNs use image extensions for real TS/fMP4. Reject only a tiny complete image or
+     * an obvious HTML error page, never a URL suffix or a MIME type. Astra's failure response
+     * is a 70-byte PNG; its working image-wrapped TS segments are much larger.
+     */
+    internal fun isNonMedia(bytes: ByteArray): Boolean {
+        val beginning = String(bytes, 0, minOf(bytes.size, 128), Charsets.UTF_8)
+            .trimStart('\uFEFF', ' ', '\r', '\n', '\t')
+        if (beginning.startsWith("<!doctype html", true) || beginning.startsWith("<html", true)) return true
+        if (bytes.size >= TS_PACKET * 3) return false
+        return (bytes.size >= 8 && bytes.copyOfRange(0, 8).contentEquals(PNG_SIGNATURE)) ||
+            (bytes.size >= 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte())
+    }
+
+    private val PNG_SIGNATURE = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
 
     private val HLS_RESOLUTION_REGEX = Regex("""RESOLUTION=(\d+)x(\d+)""")
     private val HLS_MAP_REGEX = Regex("""#EXT-X-MAP:.*?URI="([^"]+)"""")

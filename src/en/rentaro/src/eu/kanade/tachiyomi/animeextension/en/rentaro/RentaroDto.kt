@@ -380,139 +380,37 @@ data class CineFlixTrackDto(
     val label: String? = null,
 )
 
-// ============================ VidLove ============================
-// VidLove's public JSON response. Metadata is intentionally omitted: Rentaro already owns the
-// TMDB title and only needs the source plus subtitle tracks.
-@Serializable
-data class VidLoveResponseDto(
-    val subtitles: List<VidLoveSubtitleDto> = emptyList(),
-    val source: VidLoveSourceDto? = null,
-)
-
-@Serializable
-data class VidLoveSourceDto(
-    val source: String? = null,
-    val label: String? = null,
-    val url: String? = null,
-    // Inline HLS master. Its signed variants are parsed directly because `url` may point to a
-    // progressive fallback or an MP4 init fragment rather than to this playlist.
-    val manifest: String? = null,
-    val qualities: List<VidLoveQualityDto> = emptyList(),
-)
-
-@Serializable
-data class VidLoveQualityDto(
-    val quality: String? = null,
-    val url: String? = null,
-    val codec: String? = null,
-)
-
-@Serializable
-data class VidLoveSubtitleDto(
-    val label: String? = null,
-    val file: String? = null,
-    val type: String? = null,
-    val source: String? = null,
-)
-
 // ============================ VidFast ============================
-// VidFast backend, and the only one that still needs enc-dec.app.
-//
-// Its responses are encrypted by a bytecode VM embedded in the player bundle:
-// the payload is handed to an interpreter along with a virtualised global
-// environment, so there is no cipher to lift out and reimplement. The site also
-// detects devtools and stalls, which rules out capturing the algorithm from a
-// running page. Two calls per resolve therefore go through enc-dec.app — the
-// only remote dependency left in this extension.
-//
-// What *is* local: the request flow, CSRF handling, server selection, subtitle
-// lookup, and stream formatting. Only the two cipher transformations are
-// delegated. See the VIDFAST_* declarations in [RentaroExtractor] for the
-// endpoints and protocol notes.
-
-/** `enc-vidfast?stage=1`: where to POST the page token's hand-off, and the CSRF token for it. */
-@Serializable
-data class VidFastStage1Dto(
-    val status: Int? = null,
-    val result: VidFastStage1ResultDto? = null,
-)
-
-@Serializable
-data class VidFastStage1ResultDto(
-    val stage1: String? = null,
-    val token: String? = null,
-)
-
-/** `enc-vidfast?stage=2` response: the two request URLs plus the CSRF token. */
-@Serializable
-data class VidFastEncDto(
-    val status: Int? = null,
-    val result: VidFastEncResultDto? = null,
-    val error: String? = null,
-)
-
-@Serializable
-data class VidFastEncResultDto(
-    // Absolute URL the server list is POSTed to.
-    val servers: String? = null,
-    // Absolute URL prefix; the chosen server's `data` is appended as a segment.
-    val stream: String? = null,
-    // Echoed back as the X-CSRF-Token header on both POSTs.
-    val token: String? = null,
-)
-
-/** `dec-vidfast` response for the server list. */
-@Serializable
-data class VidFastServersDto(
-    val status: Int? = null,
-    val result: List<VidFastServerDto> = emptyList(),
-    val error: String? = null,
-)
+// Decrypted JSON shapes returned by VidFast's Protection Client v3 (`VidFastClient`).
 
 @Serializable
 data class VidFastServerDto(
-    // Upstream label. Only "Bravo" is retained by Rentaro.
     val name: String? = null,
-    // Free text such as "Original audio, 4K" — the only 4K hint on the list
-    // itself, and sometimes hedged ("4K?"), so the stream's own flag wins.
+    // Free text such as "Original audio, 4K?" — the master playlist carries the real heights.
     val description: String? = null,
-    // Flag or badge image; unused, kept so the shape is documented.
     val image: String? = null,
-    // Opaque; appended to the stream URL to resolve this server.
+    // Short-lived sealed token passed to the `fetch` endpoint to resolve this server's stream.
     val data: String? = null,
-)
-
-/** `dec-vidfast` response for one server's stream. */
-@Serializable
-data class VidFastStreamResponseDto(
-    val status: Int? = null,
-    val result: VidFastStreamDto? = null,
-    val error: String? = null,
 )
 
 @Serializable
 data class VidFastStreamDto(
-    // HLS master playlist, or a progressive file when `mp4` is set.
+    // HLS master/media playlist, DASH manifest, or progressive MP4 (may carry faststream-* params).
     val url: String? = null,
     // True when the CDN rejects a Referer, so the header must be omitted.
     val noReferrer: Boolean = false,
-    // True when `url` is a progressive MP4 rather than an HLS master.
+    // True when `url` is a progressive MP4 rather than an adaptive playlist.
     val mp4: Boolean = false,
-    // Authoritative 4K flag; `description` only hints at it.
     @SerialName("4kAvailable")
     val is4k: Boolean = false,
-    // Always empty in every response observed so far, so the element shape is
-    // unverified. Modelled as raw JSON rather than guessed at: a wrong field
-    // name would fail deserialisation for whatever title finally carries one.
+    // Inline caption objects (`{file, label, kind}`) when present; kept as JsonElement for safety.
     val tracks: List<JsonElement> = emptyList(),
 )
 
 /**
  * One subtitle from `/wyzie`.
  *
- * That endpoint is plain JSON with no cipher and no CSRF token, so subtitles are
- * fetched directly and are unaffected by the enc-dec.app dependency the stream
- * chain carries. Files are SubRip rather than WebVTT.
+ * Plain JSON with no cipher, so subtitles are fetched directly in parallel with the stream.
  */
 @Serializable
 data class VidFastSubtitleDto(
@@ -649,35 +547,6 @@ data class MegaPlayFileDto(
     val file: String? = null,
 )
 
-// ============================= VidSrc.pm DTOs =============================
-
-/** `vidsrc.pm/api/vidora/v1/...`: what one of its upstream sources answers. */
-@Serializable
-data class PulseResponseDto(
-    val result: Boolean = false,
-    val sources: List<PulseSourceDto>? = null,
-)
-
-@Serializable
-data class PulseSourceDto(
-    val url: String? = null,
-    val tracks: List<PulseTrackDto>? = null,
-    // Progressive files only: the heights the one URL above is also offered in.
-    val qualities: List<PulseQualityDto>? = null,
-)
-
-@Serializable
-data class PulseTrackDto(
-    val label: String? = null,
-    val file: String? = null,
-)
-
-@Serializable
-data class PulseQualityDto(
-    val height: Int? = null,
-    val url: String? = null,
-)
-
 // ====================== Videasy / VidSrc.to DTOs ======================
 
 /** `vs_src.php`: the player page the entry hands the request on to. */
@@ -699,9 +568,16 @@ data class HaruLandingDto(
 @Serializable
 data class HaruPlayerDto(
     val api: String? = null,
+    val metaApi: String? = null,
     val streamBase: String? = null,
     val apiToken: String? = null,
-)
+    val turnstile: Boolean = false,
+    val castGate: Boolean = false,
+    val rateLimited: Boolean = false,
+) {
+    val requiresVerification: Boolean
+        get() = apiToken.isNullOrBlank() && (turnstile || castGate)
+}
 
 /** vidsrc.sh `api.php`. The stream list is sealed in `data.stream_urls`; see [VidSrcCipher]. */
 @Serializable
@@ -717,6 +593,8 @@ data class HaruStreamDataDto(
     // One sealed string when the reply carries `vs`, a plain array of URLs when it does not.
     @SerialName("stream_urls")
     val streamUrls: JsonElement? = null,
+    @SerialName("stream_urls_api_host")
+    val streamUrlsApiHost: String? = null,
 )
 
 /** The decryptor the reply was sealed for, regenerated every five minutes. */
@@ -724,6 +602,7 @@ data class HaruStreamDataDto(
 data class HaruWindowDto(
     @SerialName("wasm_url")
     val wasmUrl: String? = null,
+    val wasm: String? = null,
 )
 
 @Serializable
@@ -734,7 +613,22 @@ data class HaruSubtitleDto(
 
 // ============================ ZxcStream DTOs ============================
 
-/** `/backend/fucku`: the token a sources request is made under. */
+/** The current player's metadata, used verbatim when requesting sources. */
+@Serializable
+data class FluxDetailsDto(
+    val title: String? = null,
+    val name: String? = null,
+    @SerialName("release_date")
+    val releaseDate: String? = null,
+    @SerialName("first_air_date")
+    val firstAirDate: String? = null,
+    @SerialName("last_air_date")
+    val lastAirDate: String? = null,
+    @SerialName("imdb_id")
+    val imdbId: String? = null,
+)
+
+/** `/backend/boobs`: the token a sources request is made under. */
 @Serializable
 data class FluxTokenDto(
     val token: String? = null,
@@ -742,7 +636,7 @@ data class FluxTokenDto(
     val ts: JsonPrimitive? = null,
 )
 
-/** `/backend_/sources/<server>`. Each link is sealed; see [ZxcCipher]. */
+/** `/backend/servers/<server>`. Each link is sealed; see [ZxcCipher]. */
 @Serializable
 data class FluxSourcesDto(
     val success: Boolean = false,
@@ -834,8 +728,9 @@ internal data class AkiSearchDto(
 
 @Serializable
 internal data class AkiEmbedsDto(
+    // PHP may serialise an empty server map as `[]` instead of `{}`; read flexibly.
     @SerialName("servers_iframe")
-    val iframes: Map<String, String>? = null,
+    val iframes: JsonElement? = null,
     val subtitles: JsonElement? = null,
 )
 
