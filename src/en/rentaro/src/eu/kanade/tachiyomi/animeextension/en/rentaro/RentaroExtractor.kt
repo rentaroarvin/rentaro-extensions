@@ -1034,48 +1034,109 @@ class RentaroExtractor(
         return parts.joinToString(" · ")
     }
 
+    /**
+     * Client used for the Cloudflare-gated backends.
+     *
+     * The host client carries its own Cloudflare interceptor, which opens a
+     * WebView and gives up as soon as the widget reports `interactiveBegin`
+     * before the response ever reaches this class. This client shares the
+     * host's cookie jar — the same store [CloudflareGate] writes to — but has
+     * no interceptor, so the gate here owns the browser step and the caller
+     * sees the 403 and can retry after the clearance is earned.
+     */
+    private val gateClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .cookieJar(client.cookieJar)
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .callTimeout(2, TimeUnit.MINUTES)
+            .followRedirects(true)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    /** Adds the stored clearance, if any, so a solved host is never challenged again. */
+    private fun Request.withGateCookies(): Request {
+        val cookie = CloudflareGate.cookies(url) ?: return this
+        return newBuilder().header("Cookie", cookie).build()
+    }
+
     // CineFlix sits behind Cloudflare, so every call carries the clearance
-    // CineFlixGate obtains. Clearance is bound to the user agent, hence the fixed
-    // one; it is refreshed once if the edge challenges anyway.
+    // CloudflareGate obtains. Clearance is bound to the user agent, hence the
+    // real WebView one; it is refreshed once if the edge challenges anyway.
     private fun cineFlixHeaders(): Headers = headers.newBuilder()
-        .set("User-Agent", CineFlixGate.USER_AGENT)
+        .set("User-Agent", CloudflareGate.userAgent)
         .set("Cache-Control", "no-cache")
         .set("Pragma", "no-cache")
         .set("Origin", CINEFLIX_API_BASE)
         .build()
 
-    private fun Headers.withCookie(cookie: String?): Headers = if (cookie == null) this else newBuilder().set("Cookie", cookie).build()
+    private fun Headers.withCookie(cookie: String?): Headers = if (cookie.isNullOrEmpty()) this else newBuilder().set("Cookie", cookie).build()
 
     private fun cineFlixVerificationRequired(): ProviderVerificationRequired = ProviderVerificationRequired(
         "$CINEFLIX_NAME ($CINEFLIX_API_BASE) could not pass Cloudflare browser verification. " +
             "Try another Rentaro server.",
     )
 
-    private fun Response.isCineFlixChallenge(): Boolean {
-        if (code != 403 && code != 503) return false
-        if (header("cf-mitigated") == "challenge") return true
-        val body = peekBody(4096).string()
-        return body.contains("challenges.cloudflare.com", true) || body.contains("Just a moment", true)
-    }
-
     // Runs a CineFlix call with a cleared session, refreshing the clearance once on a challenge.
     private suspend fun cineFlixCall(build: (String?) -> Request): Response {
-        // The host Cloudflare client also runs a WebView check that this interactive
-        // widget defeats, so call directly and let CineFlixGate own the clearance.
-        suspend fun send(cookie: String?): Response = client.newCall(build(cookie)).await()
+        // gateClient has no Cloudflare interceptor; CloudflareGate runs the widget itself.
+        suspend fun send(cookie: String?): Response = gateClient.newCall(build(cookie)).await()
 
-        var response = send(CineFlixGate.cookie())
-        if (response.isCineFlixChallenge()) {
+        val url = build(null).url
+        val stale = CloudflareGate.cookies(url)
+        var response = send(stale)
+        if (response.isCloudflareChallenge()) {
             response.close()
-            CineFlixGate.invalidate()
-            val cookie = CineFlixGate.cookie(force = true) ?: throw cineFlixVerificationRequired()
+            val cookie = CloudflareGate.cookie(url, stale = stale) ?: throw cineFlixVerificationRequired()
             response = send(cookie)
-            if (response.isCineFlixChallenge()) {
+            if (response.isCloudflareChallenge()) {
                 response.close()
                 throw cineFlixVerificationRequired()
             }
         }
         if (!response.isSuccessful) {
+            val code = response.code
+            response.close()
+            throw HttpException(code)
+        }
+        return response
+    }
+
+    /**
+     * Runs a Cloudflare-gated request, solving the widget only when the edge
+     * challenges, and reusing the stored clearance otherwise.
+     *
+     * @param allowUnauthorized pass a 401 through instead of failing (Sun's token refresh).
+     */
+    private suspend fun cfResponse(
+        request: Request,
+        server: String,
+        allowUnauthorized: Boolean = false,
+    ): Response {
+        suspend fun send(cookie: String?): Response = gateClient.newCall(
+            cookie?.let { request.newBuilder().header("Cookie", it).build() } ?: request.withGateCookies(),
+        ).await()
+
+        val url = request.url
+        val stale = CloudflareGate.cookies(url)
+        var response = send(stale)
+        if (response.isCloudflareChallenge()) {
+            response.close()
+            val cookie = CloudflareGate.cookie(url, stale = stale) ?: throw ProviderVerificationRequired(
+                "$server (${url.host}) could not pass Cloudflare browser verification. " +
+                    "Choose another Rentaro server.",
+            )
+            response = send(cookie.takeIf { it.isNotEmpty() })
+            if (response.isCloudflareChallenge()) {
+                response.close()
+                throw ProviderVerificationRequired(
+                    "$server (${url.host}) could not pass Cloudflare browser verification. " +
+                        "Choose another Rentaro server.",
+                )
+            }
+        }
+        if (!response.isSuccessful && !(allowUnauthorized && response.code == 401)) {
             val code = response.code
             response.close()
             throw HttpException(code)
@@ -1298,6 +1359,8 @@ class RentaroExtractor(
             .set("Referer", "$SCREENSCAPE_ORIGIN/")
             .set("Origin", SCREENSCAPE_ORIGIN)
             .set("x-screenscape-client", "web-player")
+            // The clearance is bound to this exact string; gateClient sets the matching cookies.
+            .set("User-Agent", CloudflareGate.userAgent)
             .build()
 
     /** Returns live session keys, bootstrapping once and sharing them across concurrent calls. */
@@ -1311,7 +1374,7 @@ class RentaroExtractor(
         val requestHeaders = screenscapeApiHeaders.newBuilder()
             .set("x-screenscape-bootstrap", handshake.publicKeyB64)
             .build()
-        val envelope = protectedResponse(
+        val envelope = cfResponse(
             POST("$SCREENSCAPE_ORIGIN$path", requestHeaders, ByteArray(0).toRequestBody(null), SCREENSCAPE_NO_CACHE),
             SCREENSCAPE_NAME,
         ).parseAs<ScreenscapeHandshakeDto>()
@@ -1411,7 +1474,7 @@ class RentaroExtractor(
             .set("x-api-token", auth.apiToken)
             .build()
 
-        val response = protectedResponse(GET(url, requestHeaders, SCREENSCAPE_NO_CACHE), SCREENSCAPE_NAME, allowUnauthorized = true)
+        val response = cfResponse(GET(url, requestHeaders, SCREENSCAPE_NO_CACHE), SCREENSCAPE_NAME, allowUnauthorized = true)
         // The token is renewed a little early, but a server restart still invalidates it.
         if (response.code == 401 && !retried) {
             response.close()

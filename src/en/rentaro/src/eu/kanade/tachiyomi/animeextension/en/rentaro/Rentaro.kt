@@ -782,6 +782,17 @@ class Rentaro :
             }.apply()
         }
 
+        // Sun's November catalogue retired Viduki, Freak, MBox, HINDI and Venom, and added
+        // Sealx. Older defaults named nine providers, five of which no longer answer, while
+        // Sealx could never be opted into because pruning only removes names. Reset once to
+        // the current default set; later manual choices are left alone.
+        if (!getBoolean(PREF_SCREENSCAPE_CATALOGUE_20261129_KEY, false)) {
+            edit().apply {
+                putStringSet(PREF_SCREENSCAPE_SERVERS_KEY, RentaroExtractor.SCREENSCAPE_SERVER_DEFAULT)
+                putBoolean(PREF_SCREENSCAPE_CATALOGUE_20261129_KEY, true)
+            }.apply()
+        }
+
         // Wave's old nested selector is no longer a setting. The resolver owns its mirror
         // selection, so clear the obsolete value and its migration marker.
         if (contains(PREF_VIDFAST_SERVERS_KEY) || contains(PREF_VIDFAST_SERVERS_RESET_KEY)) {
@@ -1138,6 +1149,9 @@ class Rentaro :
 
         /** Prune the retired wing.st servers and opt their users into the verified replacements. */
         private const val PREF_CINEJOY_CATALOGUE_20261127_KEY = "pref_cinejoy_catalogue_20261127"
+
+        /** One-shot refresh of the stored Sun providers to the 29 November 2026 catalogue. */
+        private const val PREF_SCREENSCAPE_CATALOGUE_20261129_KEY = "pref_screenscape_catalogue_20261129"
 
         /** One-shot swap of the dead Art MbBlast for Multi-blue in stored selections. */
         private const val PREF_NEXUS_MBBLAST_SWAP_KEY = "pref_nexus_mbblast_to_bdxs_v1"
