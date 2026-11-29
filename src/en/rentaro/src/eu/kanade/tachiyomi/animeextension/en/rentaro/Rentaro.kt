@@ -713,16 +713,11 @@ class Rentaro :
 
         // Retired server settings are no longer displayed or queried. Their names are
         // pruned from the enabled-server selection below.
-        if (contains("pref_vidlove_providers") ||
-            contains("pref_optin_yoru") ||
-            contains("pref_optin_pulse") ||
-            contains("pref_optin_haru")
-        ) {
+        if (contains("pref_vidlove_providers") || contains("pref_optin_yoru") || contains("pref_optin_pulse")) {
             edit()
                 .remove("pref_vidlove_providers")
                 .remove("pref_optin_yoru")
                 .remove("pref_optin_pulse")
-                .remove("pref_optin_haru")
                 .apply()
         }
 
@@ -1195,6 +1190,8 @@ class Rentaro :
             "pref_optin_kiss" to setOf("Kiss"),
             // Anikoto shipped as "Koto" in v59, on the same one-shot basis.
             "pref_optin_koto" to setOf("Koto"),
+            // Videasy and VidSrc.to shipped as "Haru" in v61, on the same one-shot basis.
+            "pref_optin_haru" to setOf("Haru"),
             // ZxcStream shipped as "Flux" in v62, on the same one-shot basis.
             "pref_optin_flux" to setOf("Flux"),
             // OneTouchTV shipped as "Sora" in v63, on the same one-shot basis.
