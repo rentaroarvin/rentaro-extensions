@@ -1082,20 +1082,39 @@ class RentaroExtractor(
     private suspend fun cineFlixCall(build: (String?) -> Request): Response {
         // gateClient has no Cloudflare interceptor; CloudflareGate runs the widget itself.
         suspend fun send(cookie: String?): Response = gateClient.newCall(build(cookie)).await()
+        suspend fun browser(): Response = CloudflareGate.fetch(build(null))
 
         val url = build(null).url
+        // Once a clearance has been refused over OkHttp the host stays on the browser,
+        // whose TLS fingerprint is the one Cloudflare accepted.
+        if (CloudflareGate.prefersWebView(url)) return checkResponse(browser(), cineFlixVerificationRequired())
+
         val stale = CloudflareGate.cookies(url)
         var response = send(stale)
         if (response.isCloudflareChallenge()) {
             response.close()
-            val cookie = CloudflareGate.cookie(url, stale = stale) ?: throw cineFlixVerificationRequired()
-            response = send(cookie)
+            val cookie = CloudflareGate.cookie(url, stale = stale)
+            response = if (cookie == null) browser() else send(cookie)
             if (response.isCloudflareChallenge()) {
                 response.close()
-                throw cineFlixVerificationRequired()
+                CloudflareGate.markWebViewOnly(url)
+                response = browser()
             }
         }
-        if (!response.isSuccessful) {
+        return checkResponse(response, cineFlixVerificationRequired())
+    }
+
+    /** Fails a challenged or error reply so callers always see the payload. */
+    private fun checkResponse(
+        response: Response,
+        failure: ProviderVerificationRequired,
+        allowUnauthorized: Boolean = false,
+    ): Response {
+        if (response.isCloudflareChallenge()) {
+            response.close()
+            throw failure
+        }
+        if (!response.isSuccessful && !(allowUnauthorized && response.code == 401)) {
             val code = response.code
             response.close()
             throw HttpException(code)
@@ -1117,31 +1136,28 @@ class RentaroExtractor(
         suspend fun send(cookie: String?): Response = gateClient.newCall(
             cookie?.let { request.newBuilder().header("Cookie", it).build() } ?: request.withGateCookies(),
         ).await()
+        suspend fun browser(): Response = CloudflareGate.fetch(request)
+        fun verificationRequired() = ProviderVerificationRequired(
+            "$server (${request.url.host}) could not pass Cloudflare browser verification. " +
+                "Choose another Rentaro server.",
+        )
 
         val url = request.url
+        if (CloudflareGate.prefersWebView(url)) return checkResponse(browser(), verificationRequired(), allowUnauthorized)
+
         val stale = CloudflareGate.cookies(url)
         var response = send(stale)
         if (response.isCloudflareChallenge()) {
             response.close()
-            val cookie = CloudflareGate.cookie(url, stale = stale) ?: throw ProviderVerificationRequired(
-                "$server (${url.host}) could not pass Cloudflare browser verification. " +
-                    "Choose another Rentaro server.",
-            )
-            response = send(cookie.takeIf { it.isNotEmpty() })
+            val cookie = CloudflareGate.cookie(url, stale = stale)
+            response = if (cookie.isNullOrEmpty()) browser() else send(cookie)
             if (response.isCloudflareChallenge()) {
                 response.close()
-                throw ProviderVerificationRequired(
-                    "$server (${url.host}) could not pass Cloudflare browser verification. " +
-                        "Choose another Rentaro server.",
-                )
+                CloudflareGate.markWebViewOnly(url)
+                response = browser()
             }
         }
-        if (!response.isSuccessful && !(allowUnauthorized && response.code == 401)) {
-            val code = response.code
-            response.close()
-            throw HttpException(code)
-        }
-        return response
+        return checkResponse(response, verificationRequired(), allowUnauthorized)
     }
 
     /**
