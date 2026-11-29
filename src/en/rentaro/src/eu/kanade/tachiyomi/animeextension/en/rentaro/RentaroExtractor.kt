@@ -1034,6 +1034,55 @@ class RentaroExtractor(
         return parts.joinToString(" · ")
     }
 
+    // CineFlix sits behind Cloudflare, so every call carries the clearance
+    // CineFlixGate obtains. Clearance is bound to the user agent, hence the fixed
+    // one; it is refreshed once if the edge challenges anyway.
+    private fun cineFlixHeaders(): Headers = headers.newBuilder()
+        .set("User-Agent", CineFlixGate.USER_AGENT)
+        .set("Cache-Control", "no-cache")
+        .set("Pragma", "no-cache")
+        .set("Origin", CINEFLIX_API_BASE)
+        .build()
+
+    private fun Headers.withCookie(cookie: String?): Headers = if (cookie == null) this else newBuilder().set("Cookie", cookie).build()
+
+    private fun cineFlixVerificationRequired(): ProviderVerificationRequired = ProviderVerificationRequired(
+        "$CINEFLIX_NAME ($CINEFLIX_API_BASE) could not pass Cloudflare browser verification. " +
+            "Try another Rentaro server.",
+    )
+
+    private fun Response.isCineFlixChallenge(): Boolean {
+        if (code != 403 && code != 503) return false
+        if (header("cf-mitigated") == "challenge") return true
+        val body = peekBody(4096).string()
+        return body.contains("challenges.cloudflare.com", true) || body.contains("Just a moment", true)
+    }
+
+    // Runs a CineFlix call with a cleared session, refreshing the clearance once on a challenge.
+    private suspend fun cineFlixCall(build: (String?) -> Request): Response {
+        // The host Cloudflare client also runs a WebView check that this interactive
+        // widget defeats, so call directly and let CineFlixGate own the clearance.
+        suspend fun send(cookie: String?): Response = client.newCall(build(cookie)).await()
+
+        var response = send(CineFlixGate.cookie())
+        if (response.isCineFlixChallenge()) {
+            response.close()
+            CineFlixGate.invalidate()
+            val cookie = CineFlixGate.cookie(force = true) ?: throw cineFlixVerificationRequired()
+            response = send(cookie)
+            if (response.isCineFlixChallenge()) {
+                response.close()
+                throw cineFlixVerificationRequired()
+            }
+        }
+        if (!response.isSuccessful) {
+            val code = response.code
+            response.close()
+            throw HttpException(code)
+        }
+        return response
+    }
+
     /**
      * Resolves a title through CineFlix.
      *
@@ -1042,9 +1091,10 @@ class RentaroExtractor(
      *  1. `/api/search/suggestions?q=` maps the title to the slug its playback
      *     API needs. That slug ends in a ten-character id which is the site's
      *     own and cannot be derived from TMDB data, so the lookup is required.
-     *  2. `/api/playback/challenge` issues a challenge and a difficulty.
-     *  3. `/api/playback/stream` releases the stream for a counter that clears
-     *     it, solved in-process by [CineFlixProof].
+     *  2. `/api/playback/challenge` issues the proof of work: a v3 challenge
+     *     carries a bytecode program, older ones a single hash.
+     *  3. `/api/playback/stream` releases the stream for the counters (or the
+     *     counter) that clear that work, solved in-process by [CineFlixProof].
      *
      * The challenge endpoint accepts any slug, so a wrong one is not caught
      * until step three answers `P003`; the match is therefore verified before
@@ -1060,10 +1110,10 @@ class RentaroExtractor(
     ): List<Video> {
         val slug = cineFlixSlug(title, year, isMovie) ?: return emptyList()
 
-        // Matches the supplied browser capture: the challenge and stream requests carry JSON,
-        // but no Origin, Referer or authentication cookie of their own.
-        val apiHeaders = headers.newBuilder()
+        val apiHeaders = cineFlixHeaders()
+            .newBuilder()
             .set("Accept", "application/json")
+            .set("Referer", "$CINEFLIX_API_BASE/watch/$slug")
             .build()
 
         val challengeBody = buildJsonObject {
@@ -1078,29 +1128,53 @@ class RentaroExtractor(
             }
         }.toString().toRequestBody(JSON_MEDIA_TYPE)
 
-        val challenge = protectedResponse(
-            POST("$CINEFLIX_API_BASE/api/playback/challenge", apiHeaders, challengeBody),
-            CINEFLIX_NAME,
-        ).parseAs<CineFlixChallengeDto>()
+        val challenge = cineFlixCall { cookie ->
+            POST("$CINEFLIX_API_BASE/api/playback/challenge", apiHeaders.withCookie(cookie), challengeBody)
+        }.parseAs<CineFlixChallengeDto>()
 
         val challengeId = challenge.challengeId?.takeIf { it.isNotBlank() } ?: return emptyList()
         val puzzle = challenge.challenge?.takeIf { it.isNotBlank() } ?: return emptyList()
-        val counter = CineFlixProof.solve(puzzle, challenge.difficulty ?: 0) ?: return emptyList()
 
         val streamBody = buildJsonObject {
             put("challengeId", challengeId)
-            put("counter", counter)
+            if (challenge.isV3) {
+                val program = challenge.program?.takeIf { it.isNotBlank() } ?: return emptyList()
+                // The worker caps itself at the challenge's own remaining life, minus a second.
+                val timeout = challenge.expiresAt
+                    ?.let { it - System.currentTimeMillis() - 1_000L }
+                    ?.coerceIn(1_000L, 20_000L)
+                    ?: 20_000L
+                val counters = CineFlixProof.solveV3(
+                    challengeId = challengeId,
+                    challenge = puzzle,
+                    programHex = program,
+                    rounds = challenge.rounds ?: 4,
+                    difficulty = challenge.difficulty ?: 10,
+                    timeoutMs = timeout,
+                ) ?: return emptyList()
+                put("counters", JsonArray(counters.map { JsonPrimitive(it) }))
+            } else {
+                // Legacy single-counter puzzle.
+                val counter = CineFlixProof.solve(puzzle, challenge.difficulty ?: 0) ?: return emptyList()
+                put("counter", counter)
+            }
         }.toString().toRequestBody(JSON_MEDIA_TYPE)
 
-        val response = protectedResponse(
-            POST("$CINEFLIX_API_BASE/api/playback/stream", apiHeaders, streamBody),
-            CINEFLIX_NAME,
-        ).parseAs<CineFlixStreamResponseDto>()
+        val response = cineFlixCall { cookie ->
+            POST("$CINEFLIX_API_BASE/api/playback/stream", apiHeaders.withCookie(cookie), streamBody)
+        }.parseAs<CineFlixStreamResponseDto>()
 
         val playlist = response.stream?.url?.takeIf { it.startsWith("http") } ?: return emptyList()
 
         val subtitles = response.tracks
             .filter { it.kind.equals("captions", ignoreCase = true) }
+            .sortedWith(
+                compareByDescending<CineFlixTrackDto> { it.default }
+                    .thenByDescending {
+                        it.language.equals("en", ignoreCase = true) ||
+                            it.label?.startsWith("English", ignoreCase = true) == true
+                    },
+            )
             .mapNotNull { track ->
                 val file = track.file?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
                 Track(file, track.label ?: track.language ?: "Unknown")
@@ -1168,8 +1242,13 @@ class RentaroExtractor(
             .addQueryParameter("q", title)
             .build()
 
-        val items = protectedResponse(GET(url.toString(), headers), CINEFLIX_NAME)
-            .parseAs<CineFlixSuggestionsDto>()
+        val items = cineFlixCall { cookie ->
+            val requestHeaders = cineFlixHeaders().newBuilder()
+                .set("Referer", "$CINEFLIX_API_BASE/")
+                .build()
+                .withCookie(cookie)
+            GET(url.toString(), requestHeaders)
+        }.parseAs<CineFlixSuggestionsDto>()
             .items
 
         val wanted = if (isMovie) "movie" else "series"
@@ -4679,7 +4758,8 @@ class RentaroExtractor(
         val DEFAULT_SERVERS: Set<String> = SERVER_DISPLAY_NAMES.toSet() - UNAVAILABLE_SERVERS - EXPERIMENTAL_SERVERS
 
         fun serverStatusNote(displayName: String): String? = when (displayName) {
-            CINEFLIX_NAME, SCREENSCAPE_NAME -> "browser verification may be required"
+            CINEFLIX_NAME -> "solves Cloudflare and v3 proof-of-work in-app"
+            SCREENSCAPE_NAME -> "browser verification may be required"
             HARU_NAME -> "interactive player verification required"
             else -> null
         }

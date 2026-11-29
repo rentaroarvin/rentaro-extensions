@@ -1207,6 +1207,8 @@ class Rentaro :
             "pref_optin_flux_vidstuck_20261128" to setOf("Flux"),
             // Native VidFast v3 handshake restores Wave and segment validation restores Aki.
             "pref_optin_wave_aki_20261128" to setOf("Wave", "Aki"),
+            // The native v3 proof-of-work solver and the in-app Cloudflare gate restore Dave.
+            "pref_optin_dave_pow_v3_solved_20261129" to setOf("Dave"),
         )
 
         /** Remove known failures once; a later deliberate manual opt-in is preserved. */

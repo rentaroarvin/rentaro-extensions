@@ -352,16 +352,33 @@ data class CineFlixSuggestionDto(
 
 @Serializable
 data class CineFlixChallengeDto(
+    val version: Int? = null,
+    val program: String? = null,
+    val rounds: Int? = null,
     val challengeId: String? = null,
     val challenge: String? = null,
     val difficulty: Int? = null,
     val expiresAt: Long? = null,
-)
+) {
+    /**
+     * v3 challenges ship a multi-round bytecode program evaluated by the
+     * `/playback-proof.js` worker; anything else is the legacy single-hash form.
+     */
+    val isV3: Boolean
+        get() = (version ?: 1) >= 3 || !program.isNullOrBlank() || (rounds ?: 1) > 1
+}
 
 @Serializable
 data class CineFlixStreamResponseDto(
     val stream: CineFlixStreamDto? = null,
     val tracks: List<CineFlixTrackDto> = emptyList(),
+    val segments: CineFlixSegmentsDto? = null,
+)
+
+@Serializable
+data class CineFlixSegmentsDto(
+    val intro: JsonElement? = null,
+    val credits: JsonElement? = null,
 )
 
 @Serializable
@@ -378,6 +395,7 @@ data class CineFlixTrackDto(
     val file: String? = null,
     val language: String? = null,
     val label: String? = null,
+    val default: Boolean = false,
 )
 
 // ============================ VidFast ============================
