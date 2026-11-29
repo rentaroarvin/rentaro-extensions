@@ -17,8 +17,7 @@ import org.junit.Test
 class KdParserTest {
     private val d = "$"
 
-    private fun card(slug: String, title: String) =
-        """<article class="group"><a class="relative block" aria-label="$title" href="/en/drama/$slug"><img alt="$title" src="https://img.example/$slug.jpg"></a><h3><a href="/en/drama/$slug">$title</a></h3></article>"""
+    private fun card(slug: String, title: String) = """<article class="group"><a class="relative block" aria-label="$title" href="/en/drama/$slug"><img alt="$title" src="https://img.example/$slug.jpg"></a><h3><a href="/en/drama/$slug">$title</a></h3></article>"""
 
     private val results = """
         <p class="count">938 results</p>
@@ -37,7 +36,7 @@ class KdParserTest {
     """.trimIndent()
 
     private val skeleton =
-        """<!--${d}?--><template id="B:3"></template><div aria-hidden="true"><div class="grid"><div class="animate-pulse"></div></div></div><!--/$d-->"""
+        """<!--$d?--><template id="B:3"></template><div aria-hidden="true"><div class="grid"><div class="animate-pulse"></div></div></div><!--/$d-->"""
 
     @Test
     fun `search results delivered through a completed boundary are read`() {
@@ -81,7 +80,7 @@ class KdParserTest {
     @Test
     fun `nested boundaries inside the fallback do not end it early`() {
         val nested =
-            """<!--${d}?--><template id="B:3"></template><!--${d}--><span>inner</span><!--/$d--><div class="animate-pulse"></div><!--/$d-->"""
+            """<!--$d?--><template id="B:3"></template><!--$d--><span>inner</span><!--/$d--><div class="animate-pulse"></div><!--/$d-->"""
         val html = searchPage(nested, """<div hidden id="S:3">$results</div><script>${d}RC("B:3","S:3")</script>""")
 
         val listing = KdParser.parseListing(html, 1)

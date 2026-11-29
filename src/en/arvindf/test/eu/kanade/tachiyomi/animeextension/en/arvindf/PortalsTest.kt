@@ -27,8 +27,13 @@ class PortalsTest {
         Portals.ALL.forEach { portal ->
             assertTrue("${portal.id} base", portal.base.startsWith("https://"))
             val needsPool = portal.resolver in setOf(
-                Resolver.DRAMABOX, Resolver.NETSHORT, Resolver.FLICKREELS, Resolver.GOODSHORT,
-                Resolver.IDRAMA, Resolver.KALOS, Resolver.SHORTMAX,
+                Resolver.DRAMABOX,
+                Resolver.NETSHORT,
+                Resolver.FLICKREELS,
+                Resolver.GOODSHORT,
+                Resolver.IDRAMA,
+                Resolver.KALOS,
+                Resolver.SHORTMAX,
             )
             assertEquals("${portal.id} pool", needsPool, portal.pool.isNotEmpty())
         }
@@ -514,10 +519,16 @@ class PortalsTest {
     fun `the fastest good answer wins and slow or failing tasks do not matter`() = runBlocking {
         val result = firstSuccess<String>(
             listOf(
-                { delay(400); "slow" },
+                {
+                    delay(400)
+                    "slow"
+                },
                 { throw IllegalStateException("boom") },
                 { null },
-                { delay(20); "fast" },
+                {
+                    delay(20)
+                    "fast"
+                },
             ),
         )
         assertEquals("fast", result)
