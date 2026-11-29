@@ -442,12 +442,22 @@ data class VidFastSubtitleDto(
 
 // ============================ Screenscape DTOs ============================
 
-/** Encrypted reply wrapper every Screenscape API route answers with. */
+/** Encrypted v3 handshake reply from `/api/<token route>`. */
+@Serializable
+data class ScreenscapeHandshakeDto(
+    val pk: String? = null,
+    val d: String? = null,
+    val iv: String? = null,
+    val v: Int = 0,
+)
+
+/** Encrypted v3 reply wrapper every Screenscape server route answers with. */
 @Serializable
 data class ScreenscapeEnvelopeDto(
     val d: String? = null,
-    val s: String? = null,
-    val v: Int = 1,
+    val iv: String? = null,
+    val ts: Long? = null,
+    val v: Int = 0,
 )
 
 /** Decrypted bootstrap reply: the per-session keys for every later call. */
@@ -455,6 +465,13 @@ data class ScreenscapeEnvelopeDto(
 data class ScreenscapeAuthDto(
     val responseKey: String? = null,
     val apiToken: String? = null,
+)
+
+/** Decrypted v3 response wrapper carrying the echoed timestamp and payload body. */
+@Serializable
+data class ScreenscapeBodyEnvelopeDto(
+    val ts: Long? = null,
+    val body: ScreenscapeStreamsDto? = null,
 )
 
 /** Decrypted server reply. */

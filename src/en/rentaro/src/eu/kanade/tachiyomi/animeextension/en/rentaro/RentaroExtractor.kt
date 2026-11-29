@@ -1306,18 +1306,17 @@ class RentaroExtractor(
             ?.takeIf { !forceRefresh && System.currentTimeMillis() < it.expiresAt }
             ?.let { return@withLock it }
 
-        val bootstrap = ScreenscapeCipher.randomHex(24)
-        val path = "/api/${ScreenscapeCipher.tokenRouteCode(bootstrap)}"
+        val handshake = ScreenscapeCipher.generateHandshakeKeyPair()
+        val path = "/api/${ScreenscapeCipher.tokenRouteCode(handshake.publicKeyB64)}"
         val requestHeaders = screenscapeApiHeaders.newBuilder()
-            .set("x-screenscape-bootstrap", bootstrap)
+            .set("x-screenscape-bootstrap", handshake.publicKeyB64)
             .build()
         val envelope = protectedResponse(
-            POST("$SCREENSCAPE_ORIGIN$path", requestHeaders, ByteArray(0).toRequestBody(null)),
+            POST("$SCREENSCAPE_ORIGIN$path", requestHeaders, ByteArray(0).toRequestBody(null), SCREENSCAPE_NO_CACHE),
             SCREENSCAPE_NAME,
-        ).parseAs<ScreenscapeEnvelopeDto>()
+        ).parseAs<ScreenscapeHandshakeDto>()
 
-        val auth = screenscapeOpen(envelope, bootstrap, ScreenscapeCipher.cipherContext("POST", path, emptyList()))
-            ?.parseAs<ScreenscapeAuthDto>()
+        val auth = screenscapeOpenHandshake(handshake, envelope)?.parseAs<ScreenscapeAuthDto>()
         val responseKey = auth?.responseKey?.takeIf { it.isNotBlank() } ?: return@withLock null
         val apiToken = auth.apiToken?.takeIf { it.isNotBlank() } ?: return@withLock null
 
@@ -1329,10 +1328,29 @@ class RentaroExtractor(
         ).also { screenscapeAuth = it }
     }
 
-    private fun screenscapeOpen(envelope: ScreenscapeEnvelopeDto, key: String, context: String): String? {
+    private fun screenscapeOpenHandshake(
+        handshake: ScreenscapeCipher.HandshakeKeyPair,
+        envelope: ScreenscapeHandshakeDto,
+    ): String? {
+        val pk = envelope.pk ?: return null
         val d = envelope.d ?: return null
-        val s = envelope.s ?: return null
-        return ScreenscapeCipher.open(d, s, envelope.v, key, context)
+        val iv = envelope.iv ?: return null
+        return ScreenscapeCipher.openHandshake(handshake.privateKey, pk, d, iv, envelope.v)
+    }
+
+    private fun screenscapeOpenResponse(
+        envelope: ScreenscapeEnvelopeDto,
+        responseKey: String,
+        context: String,
+    ): ScreenscapeStreamsDto? {
+        val d = envelope.d ?: return null
+        val iv = envelope.iv ?: return null
+        val ts = envelope.ts ?: return null
+        val decrypted = ScreenscapeCipher.openResponse(d, iv, ts, envelope.v, responseKey, context)
+            ?.parseAs<ScreenscapeBodyEnvelopeDto>()
+            ?: return null
+        if (decrypted.ts != ts) return null
+        return decrypted.body
     }
 
     /**
@@ -1382,16 +1400,18 @@ class RentaroExtractor(
         val auth = screenscapeAuth(forceRefresh = retried) ?: return emptyList()
         val path = "/api/${ScreenscapeCipher.routeId(auth.responseKey)}/" +
             ScreenscapeCipher.serverId(server.key, auth.responseKey)
-        val query = listOf(
-            "q" to ScreenscapeCipher.tmdbId(tmdbId, season, episode, auth.responseKey),
-            "type" to if (season != null && episode != null) "tv" else "movie",
-        )
+        val query = buildList {
+            add("q" to ScreenscapeCipher.tmdbId(tmdbId, season, episode, auth.responseKey))
+            if (server.key in SCREENSCAPE_TYPED_SERVERS) {
+                add("type" to if (season != null && episode != null) "tv" else "movie")
+            }
+        }
         val url = "$SCREENSCAPE_ORIGIN$path?" + query.joinToString("&") { (name, value) -> "$name=$value" }
         val requestHeaders = screenscapeApiHeaders.newBuilder()
             .set("x-api-token", auth.apiToken)
             .build()
 
-        val response = protectedResponse(GET(url, requestHeaders), SCREENSCAPE_NAME, allowUnauthorized = true)
+        val response = protectedResponse(GET(url, requestHeaders, SCREENSCAPE_NO_CACHE), SCREENSCAPE_NAME, allowUnauthorized = true)
         // The token is renewed a little early, but a server restart still invalidates it.
         if (response.code == 401 && !retried) {
             response.close()
@@ -1403,8 +1423,7 @@ class RentaroExtractor(
         }
 
         val envelope = response.parseAs<ScreenscapeEnvelopeDto>()
-        return screenscapeOpen(envelope, auth.responseKey, ScreenscapeCipher.cipherContext("GET", path, query))
-            ?.parseAs<ScreenscapeStreamsDto>()
+        return screenscapeOpenResponse(envelope, auth.responseKey, ScreenscapeCipher.cipherContext("GET", path, query))
             ?.streams
             .orEmpty()
     }
@@ -4084,6 +4103,17 @@ class RentaroExtractor(
         // The main site's embed documentation now points to this player/API origin.
         private const val SCREENSCAPE_ORIGIN = "https://web.screenscape.fun"
         private const val SCREENSCAPE_AUTH_TTL_MS = 240_000L
+        private val SCREENSCAPE_NO_CACHE = CacheControl.Builder().noCache().noStore().build()
+
+        /** Servers whose v3 route builder appends `&type=movie|tv` alongside `q`. */
+        private val SCREENSCAPE_TYPED_SERVERS = setOf(
+            "vidnest",
+            "vidnestfun",
+            "qsply",
+            "hayduk",
+            "cinemaos",
+            "vidlux",
+        )
 
         // KissKH (kisskh.do) is an independent catalogue of Asian dramas, films and anime with
         // its own ids; its stream and subtitle routes are keyed by [KissCipher].
@@ -4217,37 +4247,31 @@ class RentaroExtractor(
         private class ScreenscapeServer(val key: String, val label: String, val note: String = "")
 
         /**
-         * Every server the site offers, named as its own picker names them, in its order of
-         * reliability for us. All are selectable in "Sun Providers".
+         * Every server the site currently offers in `SERVER_DEFS`, named as its own picker names
+         * them, in order of reliability for us. All are selectable in "Sun Providers".
          *
-         * The default is the nine that played in a 26 September 2026 check of all 22 across
-         * six movies and episodes, following each stream through to media bytes. The rest are
-         * off by default with the reason in their label: MBox (403 on every DASH manifest),
-         * CAT, Nitro, Sealx, HINDI, Venom and Tamil (404/403/502 throughout), Vortex and ALS
-         * (429 rate-limited), FOGS, 4K and HDHub (no or download-only sources), and 4KELITE,
-         * which is CineJoy and duplicates Jay.
+         * Updated on 29 November 2026 after the site migrated to v3 (ECDH + HKDF + AES-GCM):
+         * MONGO, Elite and Sealx returned natively playable streams (`img1.hscow.com` HLS,
+         * `aws.amazon-in.workers.dev` MKV and `streamflixserver.site` MKV). The rest are off by
+         * default with the reason in their label.
          */
         private val SCREENSCAPE_SERVERS = listOf(
-            ScreenscapeServer("castel", "MONGO"), // Castle, English/Tamil/Telugu/Hindi, 4/4
-            ScreenscapeServer("drive", "Elite"), // HubCloud MKV, 4/4
-            ScreenscapeServer("viduki", "Viduki"), // English MP4 and HLS, 3/4
-            ScreenscapeServer("hindibox", "HBOX"),
-            ScreenscapeServer("vidnestfun", "Mune"),
-            ScreenscapeServer("engstream", "Scape"),
-            ScreenscapeServer("korso", "1xC"),
-            ScreenscapeServer("Elite", "Freak"),
-            ScreenscapeServer("awsind", "ALICE"),
+            ScreenscapeServer("castel", "MONGO"),
+            ScreenscapeServer("drive", "Elite"),
+            ScreenscapeServer("streamflix", "Sealx"),
+            ScreenscapeServer("hindibox", "HBOX", " - no video when tested"),
+            ScreenscapeServer("engstream", "Scape", " - no video when tested"),
+            ScreenscapeServer("vidnestfun", "Mune", " - no video when tested"),
+            ScreenscapeServer("films365", "YURI", " - no video when tested"),
+            ScreenscapeServer("korso", "1xC", " - server error when tested"),
+            ScreenscapeServer("awsind", "ALICE", " - server error when tested"),
             ScreenscapeServer("cinejoy", "4KELITE", " - same as Jay"),
-            ScreenscapeServer("moviebox2", "MBox", " - host refuses playback"),
             ScreenscapeServer("nitro", "Nitro", " - host refuses playback"),
             ScreenscapeServer("vaplayer", "Vortex", " - rate-limited when tested"),
-            ScreenscapeServer("als", "ALS", " - rate-limited when tested"),
+            ScreenscapeServer("als", "ALS", " - proxy errors or decoy streams"),
+            ScreenscapeServer("scapeplus", "CAT", " - dead stream host when tested"),
+            ScreenscapeServer("blast", "Tamil", " - dead stream host when tested"),
             ScreenscapeServer("showbox", "4K", " - rarely has sources"),
-            ScreenscapeServer("scapeplus", "CAT", " - no video when tested"),
-            ScreenscapeServer("goated", "HINDI", " - no video when tested"),
-            ScreenscapeServer("streamflix", "Sealx", " - browser playback verified; native verification required"),
-            ScreenscapeServer("helios", "Venom", " - no video when tested"),
-            ScreenscapeServer("blast", "Tamil", " - no video when tested"),
             ScreenscapeServer("filmyfly", "FOGS", " - download only"),
             ScreenscapeServer("hdhub", "HDHub", " - no video when tested"),
         )
