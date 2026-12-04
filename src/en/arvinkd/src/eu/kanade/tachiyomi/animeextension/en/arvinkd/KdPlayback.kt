@@ -18,7 +18,8 @@ internal fun kdMediaUrl(link: String): String {
 }
 
 internal fun kdMediaHeaders(headers: Headers, siteUrl: String, mediaUrl: String): Headers {
-    if (!mediaUrl.startsWith("$KD_MEDIA_RELAY/")) return headers
+    val host = mediaUrl.toHttpUrlOrNull()?.host
+    if (!mediaUrl.startsWith("$KD_MEDIA_RELAY/") && host != "hls-store.b-cdn.net") return headers
     return headers.newBuilder()
         .set("Origin", siteUrl.trimEnd('/'))
         .set("Referer", "${siteUrl.trimEnd('/')}/")
