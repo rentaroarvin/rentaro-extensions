@@ -221,6 +221,8 @@ class ArvinNd :
     // OkHttp follows the import redirect, so the response is already the local detail page.
     override fun animeDetailsRequest(anime: SAnime): Request = GET(absolute(anime.url), headers)
 
+    override suspend fun getAnimeDetails(anime: SAnime): SAnime = ndClient.newCall(animeDetailsRequest(anime)).awaitSuccess().let(::animeDetailsParse)
+
     override fun animeDetailsParse(response: Response): SAnime {
         val html = response.readNdBody()
         val document = Jsoup.parse(html, response.request.url.toString())
