@@ -20,15 +20,19 @@ import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import okhttp3.Response
+import org.jsoup.Jsoup
 
 /**
- * ReelFren (reelfren.net) is a front end over an open JSON API at api.reelfren.net that fronts
- * dozens of short-drama apps ("providers"). The website sits behind a Cloudflare challenge but the
- * API does not, so this source talks to the API only and never loads the website.
+ * ReelFren (reelfren.net) fronts dozens of short-drama apps ("providers"). The home feed and video
+ * playback endpoints on `api.reelfren.net` are open JSON APIs, while drama details (SSR HTML) and
+ * search (`/api/search`) are served from `reelfren.net` behind Cloudflare and fetched through
+ * `network.cloudflareClient`.
  *
  * Every title is identified by a provider plus a provider-specific id, so both travel together:
  * `SAnime.url` is `provider/id` and `SEpisode.url` is `provider/id/episode`.
@@ -39,13 +43,19 @@ class ArvinRf :
 
     override val name = "Arvin-RF"
 
-    // Only used to build "open in browser" links; no request in this class goes to it.
-    override val baseUrl = "https://reelfren.net"
+    override val baseUrl = SITE_URL
 
     override val lang = "en"
     override val supportsLatest = true
 
     private val preferences: SharedPreferences by getPreferencesLazy()
+
+    /**
+     * `reelfren.net` (detail pages and `/api/search`) sits behind Cloudflare, while
+     * `api.reelfren.net` (`/api/home`, `/api/video`) does not. Keeping `cloudflareClient` scoped
+     * to the site avoids opening a WebView for open API calls.
+     */
+    private val pageClient by lazy { network.cloudflareClient }
 
     // ============================ Browse / search ============================
 
@@ -77,20 +87,17 @@ class ArvinRf :
 
     override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         val index = filters.filterIsInstance<ProviderFilter>().firstOrNull()?.state ?: 0
-        val provider = ARVIN_RF_PROVIDERS.getOrNull(index - 1)?.id
+        val provider = ARVIN_RF_PROVIDERS.getOrNull(index - 1)?.id ?: preferences.providerPref
 
-        // Searching all providers at once is the point of a search box, but an empty query across
-        // all of them is a 350 KB mixed dump, so browsing falls back to the chosen provider.
-        if (query.isBlank()) return feedRequest(provider ?: preferences.providerPref, page, popular = true)
+        if (query.isBlank()) return feedRequest(provider, page, popular = true)
 
-        val url = API_URL.toHttpUrl().newBuilder()
-            .addPathSegments("api/search")
-            .addQueryParameter("q", query.trim())
-            .addQueryParameter("lang", LANG)
-            .addQueryParameter("offset", (page - 1).toString())
-            .apply { if (provider != null) addQueryParameter("provider", provider) }
-            .build()
-        return GET(url, headers)
+        return GET(searchUrl(provider, query.trim(), page), headers)
+    }
+
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
+        val request = searchAnimeRequest(page, query, filters)
+        val httpClient = if (query.isBlank()) client else pageClient
+        return httpClient.newCall(request).awaitSuccess().use { searchAnimeParse(it) }
     }
 
     override fun searchAnimeParse(response: Response): AnimesPage = parseFeed(response)
@@ -137,42 +144,71 @@ class ArvinRf :
 
     // ================================ Details ================================
 
-    override fun getAnimeUrl(anime: SAnime): String = "$baseUrl/drama/${anime.url}?lang=$LANG"
+    private val detailCacheLock = Any()
+    private var cachedDetail: CachedDetail? = null
+
+    private data class CachedDetail(
+        val animeUrl: String,
+        val fetchedAtMs: Long,
+        val detail: ParsedDetail,
+    )
+
+    override fun getAnimeUrl(anime: SAnime): String {
+        val (provider, id) = splitTitle(anime.url)
+        return detailUrl(provider, id).toString()
+    }
 
     override fun animeDetailsRequest(anime: SAnime): Request {
         val (provider, id) = splitTitle(anime.url)
-        val url = API_URL.toHttpUrl().newBuilder()
-            .addPathSegments("api/detail")
-            .addQueryParameter("provider", provider)
-            .addQueryParameter("id", id)
-            .addQueryParameter("lang", LANG)
-            .build()
-        return GET(url, headers)
+        return GET(detailUrl(provider, id), headers)
     }
 
-    override fun animeDetailsParse(response: Response): SAnime {
-        val provider = response.request.url.queryParameter("provider").orEmpty()
-        val detail = response.parseAs<DetailDto>()
+    override suspend fun getAnimeDetails(anime: SAnime): SAnime {
+        val (provider, _) = splitTitle(anime.url)
+        val detail = fetchDetail(anime)
         return SAnime.create().apply {
             detail.title?.let { title = it }
-            description = detail.intro
+            description = detail.description
             genre = providerLabel(provider)
             thumbnail_url = detail.cover?.let(::absolute)
         }
+    }
+
+    override fun animeDetailsParse(response: Response): SAnime {
+        val provider = response.request.url.pathSegments.getOrNull(1).orEmpty()
+        val detail = parseDetailHtml(response.body.string(), response.request.url.toString())
+        return SAnime.create().apply {
+            detail.title?.let { title = it }
+            description = detail.description
+            genre = providerLabel(provider)
+            thumbnail_url = detail.cover?.let(::absolute)
+        }
+    }
+
+    private suspend fun fetchDetail(anime: SAnime): ParsedDetail {
+        val now = System.currentTimeMillis()
+        synchronized(detailCacheLock) {
+            val cached = cachedDetail
+            if (cached != null && cached.animeUrl == anime.url && now - cached.fetchedAtMs < DETAIL_CACHE_TTL_MS) {
+                return cached.detail
+            }
+        }
+        val request = animeDetailsRequest(anime)
+        val html = pageClient.newCall(request).awaitSuccess().use { it.body.string() }
+        val parsed = parseDetailHtml(html, request.url.toString())
+        synchronized(detailCacheLock) {
+            cachedDetail = CachedDetail(anime.url, System.currentTimeMillis(), parsed)
+        }
+        return parsed
     }
 
     // ================================ Episodes ================================
 
     override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
         val (provider, id) = splitTitle(anime.url)
-        val detail = client.newCall(animeDetailsRequest(anime)).awaitSuccess().parseAs<DetailDto>()
+        val detail = fetchDetail(anime)
 
-        // The detail page is the episode catalogue: the video endpoint's own `totalEpisodes` can be
-        // far lower (JoyReels reports 1 for a 50-episode title) and must not be used for this.
-        val numbers = detail.videos.filter { it.available }.map { it.episode }
-            .ifEmpty { (1..(detail.episodes ?: 1)).toList() }
-
-        return numbers.sortedDescending().map { number ->
+        return detail.episodes.sortedDescending().map { number ->
             SEpisode.create().apply {
                 name = "Episode $number"
                 episode_number = number.toFloat()
@@ -304,7 +340,7 @@ class ArvinRf :
     private class ProviderFilter :
         AnimeFilter.Select<String>(
             "Provider",
-            arrayOf("All providers") + ARVIN_RF_PROVIDERS.map { it.label }.toTypedArray(),
+            arrayOf("Default provider") + ARVIN_RF_PROVIDERS.map { it.label }.toTypedArray(),
         )
 
     private fun splitTitle(url: String): Pair<String, String> = url.substringBefore('/') to url.substringAfter('/')
@@ -318,24 +354,114 @@ class ArvinRf :
         else -> url
     }
 
+    internal data class ParsedDetail(
+        val title: String?,
+        val description: String?,
+        val cover: String?,
+        val episodes: List<Int>,
+    )
+
     companion object {
+        private const val SITE_URL = "https://reelfren.net"
         private const val API_URL = "https://api.reelfren.net"
         private const val PROXY_URL = "https://proxy.reelfren.net"
         private const val LANG = "en"
         private const val CLIENT_VERSION = "v21"
+        private const val SEARCH_CLIENT_VERSION = "shell-data-v1"
         private const val WETV_CATEGORY = "10240"
 
         private const val VIDEO_ATTEMPTS = 3
         private const val RETRY_DELAY_MS = 700L
+        private const val DETAIL_CACHE_TTL_MS = 10_000L
         private const val MAX_TRACKED_LISTINGS = 32
 
         private val SUPPORTED_IDS = ARVIN_RF_PROVIDERS.map { it.id }.toSet()
         private val QUALITY_REGEX = Regex("""(\d{3,4})\s*p""", RegexOption.IGNORE_CASE)
+        private val EP_PARAM_REGEX = Regex("""[?&]ep=(\d+)""")
+        private val EPISODE_CHIP_REGEX = Regex("""(\d+)\s+Episodes?""", RegexOption.IGNORE_CASE)
+        private val NUMBER_REGEX = Regex("""\d+""")
+        private val detailJson = Json { ignoreUnknownKeys = true }
 
         private const val PREF_PROVIDER_KEY = "default_provider"
         private const val PREF_PROVIDER_DEFAULT = "mydrama"
         private const val PREF_QUALITY_KEY = "preferred_quality"
         private const val PREF_QUALITY_DEFAULT = "1080"
+
+        internal fun detailUrl(provider: String, id: String): HttpUrl = SITE_URL.toHttpUrl().newBuilder()
+            .addPathSegment("drama")
+            .addPathSegment(provider)
+            .addPathSegment(id)
+            .addQueryParameter("lang", LANG)
+            .build()
+
+        internal fun searchUrl(provider: String, query: String, page: Int): HttpUrl = SITE_URL.toHttpUrl().newBuilder()
+            .addPathSegments("api/search")
+            .addQueryParameter("q", query)
+            .addQueryParameter("provider", provider)
+            .addQueryParameter("lang", LANG)
+            .addQueryParameter("offset", (page - 1).toString())
+            .apply { if (page == 1) addQueryParameter("cv", SEARCH_CLIENT_VERSION) }
+            .build()
+
+        internal fun parseDetailHtml(html: String, url: String): ParsedDetail {
+            val doc = Jsoup.parse(html, url)
+
+            val tvSeries = doc.select("script[type=application/ld+json]").firstNotNullOfOrNull { script ->
+                runCatching { detailJson.decodeFromString<LdJsonDto>(script.data()) }
+                    .getOrNull()
+                    ?.takeIf { it.type.equals("TVSeries", ignoreCase = true) }
+            }
+
+            val title = tvSeries?.name?.trim()?.takeIf { it.isNotBlank() }
+                ?: doc.selectFirst(".detail-copy h1")?.text()?.trim()?.takeIf { it.isNotBlank() }
+                ?: doc.selectFirst("meta[property=og:title]")?.attr("content")?.trim()?.takeIf { it.isNotBlank() }
+                ?: doc.title().substringBefore(" | ").trim().takeIf { it.isNotBlank() }
+
+            val description = tvSeries?.description?.trim()?.takeIf { it.isNotBlank() }
+                ?: doc.selectFirst(".detail-copy p")?.text()?.trim()?.takeIf { it.isNotBlank() }
+                ?: doc.selectFirst("meta[property=og:description]")?.attr("content")?.trim()?.takeIf { it.isNotBlank() }
+
+            val cover = tvSeries?.image?.trim()?.takeIf { it.isNotBlank() }
+                ?: doc.selectFirst(".detail-poster img")?.attr("abs:src")?.trim()?.takeIf { it.isNotBlank() }
+                ?: doc.selectFirst("meta[property=og:image]")?.attr("content")?.trim()?.takeIf { it.isNotBlank() }
+
+            val linkNumbers = doc.select("a.episode-link[href]").mapNotNull { link ->
+                link.absUrl("href").toHttpUrlOrNull()?.queryParameter("ep")?.toIntOrNull()
+                    ?: EP_PARAM_REGEX.find(link.attr("href"))?.groupValues?.get(1)?.toIntOrNull()
+            }.filter { it > 0 }.distinct()
+
+            val rangeMax = doc.select("select[aria-label='Episode range'] option")
+                .flatMap { option -> NUMBER_REGEX.findAll(option.text()).mapNotNull { it.value.toIntOrNull() }.toList() }
+                .maxOrNull()
+
+            val chipCount = doc.select(".detail-copy .chip").firstNotNullOfOrNull { chip ->
+                EPISODE_CHIP_REGEX.find(chip.text())?.groupValues?.get(1)?.toIntOrNull()
+            }
+
+            val totalCount = tvSeries?.numberOfEpisodes?.takeIf { it > 0 }
+                ?: rangeMax?.takeIf { it > 0 }
+                ?: chipCount?.takeIf { it > 0 }
+
+            val episodes = when {
+                totalCount != null -> {
+                    val highest = maxOf(totalCount, linkNumbers.maxOrNull() ?: 0)
+                    if (linkNumbers.size >= highest && linkNumbers.max() == highest) {
+                        linkNumbers
+                    } else {
+                        (1..highest).toList()
+                    }
+                }
+                linkNumbers.isNotEmpty() -> linkNumbers
+                else -> listOf(1)
+            }
+
+            return ParsedDetail(
+                title = title,
+                description = description,
+                cover = cover,
+                episodes = episodes,
+            )
+        }
 
         internal fun feedUrl(provider: String?, page: Int, popular: Boolean): HttpUrl = API_URL.toHttpUrl().newBuilder()
             .addPathSegments("api/home")

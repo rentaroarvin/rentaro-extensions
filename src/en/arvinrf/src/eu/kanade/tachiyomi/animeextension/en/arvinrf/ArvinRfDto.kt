@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.animeextension.en.arvinrf
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 // Ids are strings on purpose: some providers use 19-digit ids that overflow a JS number, and the
@@ -21,20 +22,14 @@ data class TitleDto(
     val intro: String? = null,
 )
 
-/** `/api/detail`: the title plus its episode matrix. */
+/** `<script type="application/ld+json">` `TVSeries` block on `/drama/{provider}/{id}`. */
 @Serializable
-data class DetailDto(
-    val title: String? = null,
-    val cover: String? = null,
-    val intro: String? = null,
-    val episodes: Int? = null,
-    val videos: List<EpisodeRefDto> = emptyList(),
-)
-
-@Serializable
-data class EpisodeRefDto(
-    val episode: Int,
-    val available: Boolean = true,
+internal data class LdJsonDto(
+    @SerialName("@type") val type: String? = null,
+    val name: String? = null,
+    val description: String? = null,
+    val image: String? = null,
+    val numberOfEpisodes: Int? = null,
 )
 
 /** `/api/video`: the playable sources of one episode. */

@@ -1,7 +1,7 @@
 ext {
     extName = 'Arvin-RF'
     extClass = '.ArvinRf'
-    extVersionCode = 2
+    extVersionCode = 3
     isNsfw = false
 }
 
