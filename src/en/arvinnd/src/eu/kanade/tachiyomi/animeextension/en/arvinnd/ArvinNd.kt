@@ -17,6 +17,7 @@ import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.network.awaitSuccess
 import keiyoushi.utils.addListPreference
+import keiyoushi.utils.addSwitchPreference
 import keiyoushi.utils.delegate
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
@@ -28,6 +29,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import org.jsoup.Jsoup
@@ -38,9 +40,10 @@ import java.util.concurrent.TimeUnit
 /**
  * Narto Drama (narto-drama.com) aggregates dozens of short-drama providers behind one Laravel site.
  * Its catalogue and search endpoints answer anonymously with JSON; titles and episodes are plain HTML
- * pages with the episode sources embedded as a JavaScript literal. Nothing here needs a login, a
- * cookie or a browser challenge, and the site's home page (which does show a cookie interstitial) is
- * never requested.
+ * pages with the episode sources embedded as a JavaScript literal. The site's home page (which can
+ * show a cookie interstitial) is never requested. Pages and JSON are requested as a crawler client
+ * (see [NdHttp.kt]), which is the form the site answers most plainly, and every response is still
+ * validated, because a page or JSON body is not guaranteed on every network.
  *
  * `SAnime.url` is a site-relative link: either the `/search/import?...` link of a provider card,
  * which redirects to the local detail page, or a `/detail/watch/...` link from search.
@@ -59,7 +62,10 @@ class ArvinNd :
 
     private val preferences: SharedPreferences by getPreferencesLazy()
 
-    private val playlists by lazy { PlaylistUtils(client, headers) }
+    /** The site is read through a client that introduces itself as a crawler (see [NdHttp.kt]). */
+    private val ndClient: OkHttpClient by lazy { client.asNartoClient { preferences.crawlerAgent } }
+
+    private val playlists by lazy { PlaylistUtils(ndClient, headers) }
 
     private val xhrHeaders by lazy {
         headers.newBuilder()
@@ -96,7 +102,7 @@ class ArvinNd :
             .addQueryParameter("limit", SEARCH_LIMIT.toString())
             .addQueryParameter("lang", LANG)
             .build()
-        val result = client.newCall(GET(url, xhrHeaders)).awaitSuccess().parseAs<SearchDto>()
+        val result = ndClient.newCall(GET(url, xhrHeaders)).awaitSuccess().readNdBody().parseAs<SearchDto>()
 
         // The index mixes languages (about a third of the hits are Indonesian); show only English. Hits carry
         // a locale such as `en-US`, never the bare `en` that this source reports as its language.
@@ -192,7 +198,7 @@ class ArvinNd :
                 }
             }
             .build()
-        return client.newCall(GET(url, xhrHeaders)).awaitSuccess().parseAs<SectionsDto>()
+        return ndClient.newCall(GET(url, xhrHeaders)).awaitSuccess().readNdBody().parseAs<SectionsDto>()
     }
 
     // The abstract request/parse pairs are unused: every call above is a suspend override.
@@ -216,8 +222,7 @@ class ArvinNd :
     override fun animeDetailsRequest(anime: SAnime): Request = GET(absolute(anime.url), headers)
 
     override fun animeDetailsParse(response: Response): SAnime {
-        val html = response.use { it.body.string() }
-        requireNoBrowserCheck(html)
+        val html = response.readNdBody()
         val document = Jsoup.parse(html, response.request.url.toString())
         return SAnime.create().apply {
             document.selectFirst("h1")?.text()?.takeIf { it.isNotBlank() }?.let { title = it }
@@ -230,10 +235,9 @@ class ArvinNd :
     // ================================ Episodes ================================
 
     override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
-        val response = client.newCall(animeDetailsRequest(anime)).awaitSuccess()
+        val response = ndClient.newCall(animeDetailsRequest(anime)).awaitSuccess()
         val path = response.request.url.encodedPath
-        val html = response.use { it.body.string() }
-        requireNoBrowserCheck(html)
+        val html = response.readNdBody()
 
         val links: List<Pair<Int, String>> = if (path.startsWith(DUMMY_PREFIX)) {
             // Providers the site has not imported open a "dummy" page whose own list holds every
@@ -279,8 +283,7 @@ class ArvinNd :
      * 200 with a body that is not media at all.
      */
     override suspend fun getVideoList(hoster: Hoster): List<Video> {
-        val html = client.newCall(GET(absolute(hoster.hosterUrl), headers)).awaitSuccess().use { it.body.string() }
-        requireNoBrowserCheck(html)
+        val html = ndClient.newCall(GET(absolute(hoster.hosterUrl), headers)).awaitSuccess().readNdBody()
 
         // Each episode page lists every episode, but a fresh source is only guaranteed for the one the
         // page was opened for, so the entry is matched on the number in the link.
@@ -340,16 +343,17 @@ class ArvinNd :
         return try {
             // The server answers a repair with its reason even on an error status, so the body is read either way.
             refreshClient.newCall(GET(url, xhrHeaders)).await().use { response ->
-                response.body.string().parseAs<RefreshDto>()
+                response.readNdBody().parseAs<RefreshDto>()
             }
         } catch (e: IOException) {
+            if (e is NdAccessException) throw e
             null
         } catch (e: SerializationException) {
             null
         }
     }
 
-    private val refreshClient by lazy { client.newBuilder().callTimeout(REFRESH_TIMEOUT_SECONDS, TimeUnit.SECONDS).build() }
+    private val refreshClient by lazy { ndClient.newBuilder().callTimeout(REFRESH_TIMEOUT_SECONDS, TimeUnit.SECONDS).build() }
 
     private fun refreshUrl(html: String, episode: Int): HttpUrl? {
         val base = jsString(html, "refreshSourceBaseUrl")?.toHttpUrlOrNull() ?: return null
@@ -382,7 +386,7 @@ class ArvinNd :
     private fun resolveSource(source: String, subtitles: List<Track>): List<Video> {
         val probe = headers.newBuilder().set("Range", "bytes=0-63").build()
         val head = try {
-            client.newCall(GET(source, probe)).execute().use { response ->
+            ndClient.newCall(GET(source, probe)).execute().use { response ->
                 if (!response.isSuccessful) return emptyList()
                 String(response.peekBody(HEAD_BYTES).bytes(), Charsets.ISO_8859_1).trimStart()
             }
@@ -459,17 +463,19 @@ class ArvinNd :
         return null
     }
 
-    /** The home page answers a cookie interstitial instead of content when the site wants a browser. */
-    private fun requireNoBrowserCheck(html: String) {
-        if (BROWSER_CHECK in html) throw Exception("Narto Drama asked for a browser check; open it in WebView once and retry")
-    }
-
     // ================================ Settings ================================
 
     private val SharedPreferences.providerPref by preferences.delegate(PREF_PROVIDER_KEY, PREF_PROVIDER_DEFAULT)
     private val SharedPreferences.qualityPref by preferences.delegate(PREF_QUALITY_KEY, PREF_QUALITY_DEFAULT)
+    private val SharedPreferences.crawlerAgent by preferences.delegate(PREF_AGENT_KEY, PREF_AGENT_DEFAULT)
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        screen.addSwitchPreference(
+            key = PREF_AGENT_KEY,
+            default = PREF_AGENT_DEFAULT,
+            title = "Crawler user agent",
+            summary = "Read the site as a search-engine crawler. Turn this off to introduce the source as an ordinary browser.",
+        )
         screen.addListPreference(
             key = PREF_PROVIDER_KEY,
             title = "Provider shown in Popular and Latest",
@@ -508,8 +514,6 @@ class ArvinNd :
         private const val LOCALE = "en-US"
         private const val WATCH_PREFIX = "/detail/watch/"
         private const val DUMMY_PREFIX = "/detail/dummy/"
-        private const val BROWSER_CHECK = "Checking your browser"
-
         private const val MIN_QUERY_LENGTH = 2
         private const val SEARCH_LIMIT = 50
         private const val MAX_TRACKED_LISTINGS = 32
@@ -522,5 +526,7 @@ class ArvinNd :
         private const val PREF_PROVIDER_DEFAULT = "anyreel"
         private const val PREF_QUALITY_KEY = "preferred_quality"
         private const val PREF_QUALITY_DEFAULT = "1080"
+        private const val PREF_AGENT_KEY = "crawler_user_agent"
+        private const val PREF_AGENT_DEFAULT = true
     }
 }
