@@ -227,7 +227,10 @@ class ArvinKd :
     private fun resolve(link: String, subtitles: List<Track>): List<Video> {
         val playbackUrl = kdMediaUrl(link)
         val videoHeaders = kdMediaHeaders(headers, baseUrl, playbackUrl)
-        val probe = videoHeaders.newBuilder().set("Range", "bytes=0-63").build()
+        val probe = videoHeaders.newBuilder()
+            .set("Range", "bytes=0-63")
+            .set("Accept-Encoding", "identity")
+            .build()
         val head = try {
             client.newCall(GET(playbackUrl, probe)).execute().use { response ->
                 // Keep signed URLs and their tokens out of logs.
