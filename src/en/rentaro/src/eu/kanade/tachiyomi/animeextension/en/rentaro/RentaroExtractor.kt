@@ -2510,11 +2510,13 @@ class RentaroExtractor(
 
     private class FluxLink(val server: String, val url: String, val height: Int?, val type: String)
 
-    private fun fluxHeaders(media: FluxMedia): Headers = headers.newBuilder()
+    private fun fluxHeaders(referer: String): Headers = headers.newBuilder()
         .set("Accept", "application/json, text/plain, */*")
         .set("Origin", FLUX_ORIGIN)
-        .set("Referer", media.referer)
+        .set("Referer", referer)
         .build()
+
+    private fun fluxHeaders(media: FluxMedia): Headers = fluxHeaders(media.referer)
 
     /**
      * ZxcStream's main player now embeds VidStuck. Read its metadata, mint its per-server token,
@@ -2532,8 +2534,24 @@ class RentaroExtractor(
     ): List<Video> {
         if (tmdbId.isBlank()) return emptyList()
         val type = if (isMovie) "movie" else "tv"
+        val season = if (isMovie) null else seasonId.toIntOrNull()
+        val episode = if (isMovie) null else episodeId.toIntOrNull()
+        if (!isMovie && (season == null || episode == null)) return emptyList()
+
+        val referer = if (isMovie) "$FLUX_ORIGIN/embed/movie/$tmdbId" else "$FLUX_ORIGIN/embed/tv/$tmdbId/$season/$episode"
+        val detailsToken = fluxToken(FLUX_DETAILS_PATH, tmdbId, type, season, episode, referer) ?: return emptyList()
+        val detailsUrl = "$FLUX_ORIGIN/backend/tmdb/details/$type/$tmdbId".toHttpUrl().newBuilder().apply {
+            addQueryParameter("language", "en-US")
+            addQueryParameter(ZxcCipher.PATH, FLUX_DETAILS_PATH)
+            addQueryParameter(ZxcCipher.TIMESTAMP, detailsToken.timestamp)
+            addQueryParameter(ZxcCipher.TICKET, detailsToken.value)
+            if (season != null && episode != null) {
+                addQueryParameter(ZxcCipher.SEASON, season.toString())
+                addQueryParameter(ZxcCipher.EPISODE, episode.toString())
+            }
+        }.build()
         val details = protectedResponse(
-            GET("$FLUX_ORIGIN/backend/tmdb/details/$type/$tmdbId?language=en-US", headers),
+            GET(detailsUrl, fluxHeaders(referer)),
             FLUX_NAME,
         ).parseAs<FluxDetailsDto>()
         val date = details.releaseDate?.takeIf { it.isNotBlank() }
@@ -2547,10 +2565,9 @@ class RentaroExtractor(
             date = date,
             latestDate = details.lastAirDate,
             imdbId = details.imdbId,
-            season = if (isMovie) null else seasonId.toIntOrNull(),
-            episode = if (isMovie) null else episodeId.toIntOrNull(),
+            season = season,
+            episode = episode,
         )
-        if (!isMovie && (media.season == null || media.episode == null)) return emptyList()
 
         return coroutineScope {
             val subtitles = async { fluxSubtitles(media, subLimit) }
@@ -2664,26 +2681,42 @@ class RentaroExtractor(
     }
 
     /** The token for [path], with the same encrypted identity the current player sends. */
-    private suspend fun fluxToken(path: String, media: FluxMedia): FluxToken? {
+    private suspend fun fluxToken(path: String, media: FluxMedia): FluxToken? = fluxToken(
+        path = path,
+        tmdbId = media.tmdbId,
+        type = media.type,
+        season = media.season,
+        episode = media.episode,
+        referer = media.referer,
+    )
+
+    private suspend fun fluxToken(
+        path: String,
+        tmdbId: String,
+        type: String,
+        season: Int?,
+        episode: Int?,
+        referer: String,
+    ): FluxToken? {
         val identity = buildJsonObject {
-            put("id", media.tmdbId)
-            put("media_type", media.type)
+            put("id", tmdbId)
+            put("media_type", type)
             put("path", path)
-            media.season?.let { put("season", it) }
-            media.episode?.let { put("episode", it) }
+            season?.let { put("season", it) }
+            episode?.let { put("episode", it) }
         }.toString()
         val body = buildJsonObject {
-            put(ZxcCipher.ID, media.tmdbId)
-            put(ZxcCipher.MEDIA_TYPE, media.type)
+            put(ZxcCipher.ID, tmdbId)
+            put(ZxcCipher.MEDIA_TYPE, type)
             put(ZxcCipher.PATH, path)
-            put("fuck", ZxcCipher.encryptFrontendToken(identity))
-            media.season?.let { put(ZxcCipher.SEASON, it) }
-            media.episode?.let { put(ZxcCipher.EPISODE, it) }
+            put(ZxcCipher.TOKEN_IDENTITY_KEY, ZxcCipher.encryptFrontendToken(identity))
+            season?.let { put(ZxcCipher.SEASON, it) }
+            episode?.let { put(ZxcCipher.EPISODE, it) }
         }.toString().toRequestBody(JSON_MEDIA_TYPE)
 
         repeat(FLUX_TOKEN_ATTEMPTS) {
             val reply = try {
-                client.newCall(POST("$FLUX_ORIGIN/backend/boobs", fluxHeaders(media), body)).awaitSuccess().parseAs<FluxTokenDto>()
+                client.newCall(POST("$FLUX_ORIGIN${ZxcCipher.TOKEN_ENDPOINT}", fluxHeaders(referer), body)).awaitSuccess().parseAs<FluxTokenDto>()
             } catch (_: HttpException) {
                 null
             } catch (_: IOException) {
@@ -4204,7 +4237,8 @@ class RentaroExtractor(
         private const val FLUX_ORIGIN = "https://vidstuck.cc"
         private const val FLUX_SUBTITLE_ORIGIN = FLUX_ORIGIN
 
-        /** The pseudo-server a subtitle request's token is minted for. */
+        /** The pseudo-server paths for metadata and subtitle token minting. */
+        private const val FLUX_DETAILS_PATH = "details"
         private const val FLUX_SUBTITLE_PATH = "subtitle"
 
         private const val FLUX_TOKEN_ATTEMPTS = 2
@@ -4213,9 +4247,11 @@ class RentaroExtractor(
 
         private class FluxServer(val key: String, val label: String)
 
-        /** The current main player's default server, including its DASH renditions. */
+        /** Verified playable VidStuck servers across movies, TV, and anime (checked 6 December 2026). */
         private val FLUX_SERVERS = listOf(
             FluxServer("andromeda", "Andromeda"),
+            FluxServer("milkyway", "Milky Way"),
+            FluxServer("atlas", "Atlas"),
         )
 
         // OneTouchTV's public Devcorp catalogue and playback API.
@@ -4238,27 +4274,29 @@ class RentaroExtractor(
          * Every server the site currently offers in `SERVER_DEFS`, named as its own picker names
          * them, in order of reliability for us. All are selectable in "Sun Providers".
          *
-         * Updated on 29 November 2026 after the site migrated to v3 (ECDH + HKDF + AES-GCM):
-         * MONGO, Elite and Sealx returned natively playable streams (`img1.hscow.com` HLS,
-         * `aws.amazon-in.workers.dev` MKV and `streamflixserver.site` MKV). The rest are off by
-         * default with the reason in their label.
+         * Updated on 6 December 2026 against the verified live player (`09fwrmsacptys.js`):
+         * Sealx (`streamflix`), Elite (`drive`), CAT (`scapeplus`) and ALS (`als`) returned
+         * playable streams. `castel` was renamed from MONGO to MSBOX and its `mbfiles.spacemb.site`
+         * host failed DNS (`ERR_NAME_NOT_RESOLVED`), so it is off by default; Viduki returned to
+         * `SERVER_DEFS` with HTTP 500 errors.
          */
         private val SCREENSCAPE_SERVERS = listOf(
-            ScreenscapeServer("castel", "MONGO"),
-            ScreenscapeServer("drive", "Elite"),
             ScreenscapeServer("streamflix", "Sealx"),
+            ScreenscapeServer("drive", "Elite"),
+            ScreenscapeServer("scapeplus", "CAT"),
+            ScreenscapeServer("als", "ALS"),
+            ScreenscapeServer("castel", "MSBOX", " - dead stream host when tested"),
+            ScreenscapeServer("cinejoy", "4KELITE", " - same as Jay"),
+            ScreenscapeServer("blast", "Tamil", " - audio proxy blocked"),
             ScreenscapeServer("hindibox", "HBOX", " - no video when tested"),
             ScreenscapeServer("engstream", "Scape", " - no video when tested"),
             ScreenscapeServer("vidnestfun", "Mune", " - no video when tested"),
-            ScreenscapeServer("films365", "YURI", " - no video when tested"),
+            ScreenscapeServer("films365", "YURI", " - server error when tested"),
             ScreenscapeServer("korso", "1xC", " - server error when tested"),
             ScreenscapeServer("awsind", "ALICE", " - server error when tested"),
-            ScreenscapeServer("cinejoy", "4KELITE", " - same as Jay"),
+            ScreenscapeServer("viduki", "Viduki", " - server error when tested"),
             ScreenscapeServer("nitro", "Nitro", " - host refuses playback"),
             ScreenscapeServer("vaplayer", "Vortex", " - rate-limited when tested"),
-            ScreenscapeServer("als", "ALS", " - proxy errors or decoy streams"),
-            ScreenscapeServer("scapeplus", "CAT", " - dead stream host when tested"),
-            ScreenscapeServer("blast", "Tamil", " - dead stream host when tested"),
             ScreenscapeServer("showbox", "4K", " - rarely has sources"),
             ScreenscapeServer("filmyfly", "FOGS", " - download only"),
             ScreenscapeServer("hdhub", "HDHub", " - no video when tested"),
@@ -4321,11 +4359,11 @@ class RentaroExtractor(
         /**
          * The VidFast servers queried, so no nested setting is needed.
          *
-         * Verified live on 28 November 2026 across movies and TV: vRapid and vBlaze deliver
-         * 4K/1080p/720p/480p fMP4 HLS and Bravo delivers 1080p/720p/480p MPEG-TS HLS.
-         * Cobra's segments answered 503 and Delta answered 404, so they are left out.
+         * Verified live on 6 December 2026 across movies, TV and anime: vRapid delivers 4K/1080p
+         * HLS, Bravo delivers 1080p HLS, vBlaze delivers 4K on select titles, and Cobra is enabled
+         * alongside them. Delta returned no sources on every tested title and is left out.
          */
-        private val VIDFAST_SERVERS = setOf("vRapid", "vBlaze", "Bravo")
+        private val VIDFAST_SERVERS = setOf("vRapid", "vBlaze", "Cobra", "Bravo")
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val CINEJOY_REQUEST_MEDIA_TYPE = "text/plain; charset=utf-8".toMediaType()
@@ -4472,7 +4510,7 @@ class RentaroExtractor(
         private val NEXUS_EPISODE_TAG_REGEX = Regex("""\bS\d{1,2}E\d{1,4}\b""", RegexOption.IGNORE_CASE)
 
         /** Upstream names the newer scrapers lead their quality strings with. */
-        private val NEXUS_UPSTREAM_NAMES = setOf("xdownloader", "purstream", "pulse", "vixolity")
+        private val NEXUS_UPSTREAM_NAMES = setOf("purstream", "pulse", "vixolity", "icemango", "mahalala")
 
         /**
          * Codec tags whose digits would otherwise be read as a resolution.
@@ -4530,157 +4568,64 @@ class RentaroExtractor(
         private val NEXUS_REFERER_HOST_SUFFIXES = listOf("workers.dev", "itsnitrox.tech")
 
         /**
-         * The scrapers the Nexus backend advertises, each a separate upstream
+         * The active scrapers offered for the Nexus backend, each a separate upstream
          * site reached by its own request.
          *
-         * `scraper` is the wire value /api/sources expects; `label` is the
-         * backend's own display name with its redundant tag trimmed.
-         *
-         * `hitRate` is how many of four probe titles (two films, two episodes)
-         * the scraper returned a playable source for. It measures catalogue
-         * coverage, not reliability: a scraper answering for two of four simply
-         * carries fewer titles, and works normally for those it has.
+         * Updated on 6 December 2026 against the live `/api/servers` inventory and media-byte
+         * probes across movies, TV series and anime. Dead and retired scrapers were removed;
+         * blocked/auth-gated scrapers remain selectable off by default with a status note.
          */
         val NEXUS_PROVIDERS = listOf(
             NexusProvider("castle", "CastVid", 4),
-            NexusProvider("ophim", "Ophm", 4),
-            NexusProvider("yomovies", "StreamX", 4),
-            NexusProvider("vidapi", "VidPi", 4),
+            NexusProvider("mahalala", "Mahalala", 4),
+            NexusProvider("icemango", "Icemango", 3),
+            NexusProvider("nitro", "Nitro", 4),
             NexusProvider("streamflix", "StremFx", 4),
-            NexusProvider("nitro", "Nitro", 3),
-            NexusProvider("bdxs", "Multi-blue", 3),
-            NexusProvider("rive-citadel", "Citadel", 3),
-            NexusProvider("watchout", "Multi-bill", 3),
-            NexusProvider("rive-primevids", "Prvibd", 3),
-            NexusProvider("imovr", "Topflix", 3),
-            NexusProvider("awsind", "AwsPly", 3),
-            NexusProvider("k4khdhub", "4k-Hub", 3),
-            // The only DASH provider, and the one the site's own player uses.
-            NexusProvider("mhbox", "MhPly", 2),
-            NexusProvider("mbox", "MbPly", 2),
-            NexusProvider("stvv", "Stvvid", 2),
-            NexusProvider("hdhub4u", "4k-bk", 2),
-            NexusProvider("rive-flowcast", "River", 1),
-            NexusProvider("rive-hindicast", "HindiSk", 1),
-            NexusProvider("levi", "Hevily", 0),
-            NexusProvider("toonstream", "TunWatch", 0),
-            NexusProvider("tamilblasters", "TamBlast", 0),
-            NexusProvider("filmyfly", "FlyVid", 0),
-            NexusProvider("em-8", "VidHindi", 0),
-            // Added to the backend by 26 September 2026. Off by default, see the sets below.
-            NexusProvider("hdhub4u-direct", "4k-bkl", 3),
-            NexusProvider("k4khdhub-direct", "4k-Hublink", 4),
-            NexusProvider("filmyfly-direct", "FlyVid Direct", 0),
-            // Added to the backend by 10 October 2026, probed against Fight Club, Interstellar,
-            // Breaking Bad S1E1 and Squid Game S1E1. Lolly (holly), AsiaLug, Gbru, Vip-4K and
-            // Kutti were withdrawn at the same time and are no longer advertised.
-            NexusProvider("xdownloader", "XDrop", 4),
             NexusProvider("purstream", "PureWave", 4),
-            NexusProvider("vixolity", "Vixo", 3),
-            NexusProvider("moviesdrive", "MD-4K", 2),
+            NexusProvider("k4khdhub", "4k-Hub", 4),
+            NexusProvider("k4khdhub-direct", "4k-Hublink", 4),
+            NexusProvider("moviesdrive", "MD-4K", 4),
+            NexusProvider("hdhub4u-direct", "4k-bkl", 3),
+            NexusProvider("hdhub4u", "4k-bk", 2),
+            NexusProvider("ophim", "Ophm", 3),
+            NexusProvider("awsind", "AwsPly", 2),
+            // Blocked / auth-gated providers kept selectable off by default.
+            NexusProvider("vixolity", "Vixo", 0),
             NexusProvider("movone", "MovOne", 0),
             NexusProvider("showbox-online", "Xuhd", 0),
         )
 
         /**
-         * Art providers that returned no source for all six anime/Western/Korean movie and TV
-         * probes on 20 September 2026. They remain available to select manually.
-         */
-        val NEXUS_NO_SOURCE_PROVIDERS: Set<String> = setOf(
-            "imovr",
-            "rive-hindicast",
-            "levi",
-            "toonstream",
-            "tamilblasters",
-            "filmyfly",
-            "em-8",
-            "filmyfly-direct",
-        )
-
-        /**
-         * Scrapers enabled out of the box, chosen by hand rather than derived
-         * from [NexusProvider.hitRate].
+         * Working scrapers enabled out of the box, each verified on 6 December 2026.
          *
-         * The hit rate only counts how many probe titles a scraper answered
-         * for, which says nothing about whether the answer plays. Every entry
-         * below was followed through to real media bytes across two titles;
-         * the counts are how many of its sources returned video. Providers
-         * offer several mirrors, so a single dead one does not condemn the
-         * scraper — checking only the first source is what made some of these
-         * look broken earlier.
+         * Nitro recovered and now serves playable HLS across movies, TV and anime; Mahalala and
+         * Icemango are new live Nexus scrapers verified through to playable media bytes; AwsPly
+         * and 4k-bk play on matched titles; Ophm returns live m3u8 playlists (CDN may be
+         * region-dependent).
          */
         val NEXUS_PROVIDER_DEFAULT: Set<String> = setOf(
-            "castle", // CastVid - HLS, 9/9 sources
-            "streamflix", // StremFx - MKV, 2/2
-            // Multi-blue - HLS, 4/6 titles on 26 September 2026, multi-audio (Hindi, English,
-            // Tamil, Telugu, ...). Its master host needs the site Referer, see
-            // [NEXUS_REFERER_HOST_SUFFIXES].
-            "bdxs",
-            "mhbox", // MhPly   - DASH, 3/3, what the site's own player uses
-            "k4khdhub", // 4k-Hub  - MKV, 5/14, the only 2160p source
-            "vidapi", // VidPi   - HLS, 4/10 on 26 September 2026, rejects a Referer
-            "hdhub4u", // 4k-bk   - MKV, 2/3
-            "ophim", // Ophm    - 9/10 titles playable on 26 September 2026
-            // Citadel - HLS, 10/11 titles. Was written off against Western
-            // probes; it is an Indian-catalogue provider and answers for
-            // Bollywood and South Indian cinema with up to 12 per-language
-            // sources. Its segments are MPEG-TS behind image/jpeg, like Jay's
-            // Nebula.
-            "rive-citadel",
-            // 4k-bkl / 4k-Hublink - MKV via hubcloud/hubdrive/hubcdn pages, followed through by
-            // resolveHubPage. 5 of 6 titles playable on 26 September 2026 (Breaking Bad was the
-            // miss: its only page is a deleted hubdrive file); 4k-Hublink is up to 2160p REMUX.
-            "hdhub4u-direct",
-            "k4khdhub-direct",
-            // Added 10 October 2026, each followed through to media on the four probe titles:
-            "xdownloader", // XDrop    - MP4 with byte ranges, 4/4, per-title audio languages
-            "purstream", // PureWave - HLS, 4/4, multi-audio (French default, English) with subs
-            "vixolity", // Vixo     - HLS up to 1080p, 3/4 (Squid Game's master answered 502)
-            "moviesdrive", // MD-4K  - MKV up to 2160p, 2/4, Google no-seek mirrors only
+            "castle", // CastVid - HLS across movies, TV and anime
+            "mahalala", // Mahalala - 1080p MP4
+            "icemango", // Icemango - 1080p HLS across movies and anime
+            "nitro", // Nitro - HLS across movies, TV and anime
+            "streamflix", // StremFx - MKV across movies, TV and anime
+            "purstream", // PureWave - HLS across movies, TV and anime
+            "k4khdhub", // 4k-Hub - MKV across movies, TV and anime
+            "k4khdhub-direct", // 4k-Hublink - MKV via hub pages across movies, TV and anime
+            "moviesdrive", // MD-4K - MKV across movies, TV and anime
+            "hdhub4u-direct", // 4k-bkl - MKV via hub pages on movies
+            "hdhub4u", // 4k-bk - HLS/MKV on matched titles
+            "ophim", // Ophm - HLS playlists
+            "awsind", // AwsPly - 1080p on matched titles
         )
 
         /**
-         * Scrapers that returned no playable source, so a note can distinguish
-         * "off by choice" from "known not to work".
+         * Scrapers that resolve real sources but whose upstream refuses playback (HTTP 403/502).
          *
-         * Retested against region-matched content - Bollywood, South Indian,
-         * Korean, Chinese, Spanish and cartoons - rather than the Western titles
-         * the first pass used, because most of these names are region-specific.
-         * That reclassified two of them:
-         *
-         *  - rive-citadel is now enabled: it is an Indian-catalogue provider,
-         *    playable for 10 of 11 titles once probed with the right content.
-         *  - mbox, nitro and rive-flowcast do carry non-Western titles and
-         *    return many sources, but every host answers 403 on three
-         *    consecutive attempts, so they stay off as [NEXUS_UPSTREAM_BLOCKED].
-         *
-         * The rest answer nothing whatever the region.
+         * Vixo (vixolity) returns worker HLS URLs for every probed title, but its upstream
+         * `ha.vixolity.com` currently answers 403 (worker 502), checked 6 December 2026.
          */
-        private val NEXUS_KNOWN_DEAD = setOf(
-            "watchout",
-            "imovr",
-            "awsind",
-            "yomovies",
-            "rive-primevids",
-            "rive-hindicast",
-            "rive-asiacloud",
-            "levi",
-            "toonstream",
-            "tamilblasters",
-            "filmyfly",
-            "em-8",
-            "filmyfly-direct",
-        )
-
-        /**
-         * Scrapers that resolve real sources but whose CDN refuses the request.
-         *
-         * Distinguished from [NEXUS_KNOWN_DEAD] because the catalogue is there -
-         * nitro answers for 10 of 15 region-matched titles, mbox for 12 with up
-         * to 31 sources - and only the fetch fails. nitro additionally serves ad
-         * CDN segments when it does answer. Worth revisiting if the block lifts.
-         */
-        private val NEXUS_UPSTREAM_BLOCKED = setOf("nitro", "mbox", "rive-flowcast")
+        private val NEXUS_UPSTREAM_BLOCKED = setOf("vixolity")
 
         /**
          * Scrapers whose file host sits behind a Cloudflare browser challenge, which a player
@@ -4688,7 +4633,7 @@ class RentaroExtractor(
          * challenge (`cf-mitigated: challenge`), not a refusal of the request itself.
          *
          * movone (MovOne) lists up to 36 files a title, but its a.111477.xyz host answers every
-         * request, Referer or not, with "Just a moment..." (403), checked 10 October 2026.
+         * request, Referer or not, with "Just a moment..." (403).
          */
         private val NEXUS_CHALLENGE_REQUIRED = setOf("movone")
 
@@ -4699,12 +4644,6 @@ class RentaroExtractor(
          */
         private val NEXUS_COOKIE_REQUIRED = setOf("showbox-online")
 
-        /**
-         * Scrapers withdrawn from the default because they almost never play: Stvvid (stvv)
-         * produced playable media for 1 of 10 titles on 26 September 2026, down from 4 of 6.
-         */
-        val NEXUS_RARELY_PLAYS: Set<String> = setOf("stvv")
-
         /** Entry labels for the provider preference, ordered as the list is. */
         fun nexusProviderEntries(): List<String> = NEXUS_PROVIDERS.map { provider ->
             val note = when {
@@ -4712,8 +4651,6 @@ class RentaroExtractor(
                 provider.scraper in NEXUS_UPSTREAM_BLOCKED -> " - host refuses playback"
                 provider.scraper in NEXUS_CHALLENGE_REQUIRED -> " - challenge required"
                 provider.scraper in NEXUS_COOKIE_REQUIRED -> " - needs a Febbox login"
-                provider.scraper in NEXUS_KNOWN_DEAD -> " - no video when tested"
-                provider.scraper in NEXUS_RARELY_PLAYS -> " - rarely plays when tested"
                 else -> ""
             }
             "${provider.label}$note"

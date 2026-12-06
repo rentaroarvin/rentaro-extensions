@@ -782,14 +782,13 @@ class Rentaro :
             }.apply()
         }
 
-        // Sun's November catalogue retired Viduki, Freak, MBox, HINDI and Venom, and added
-        // Sealx. Older defaults named nine providers, five of which no longer answer, while
-        // Sealx could never be opted into because pruning only removes names. Reset once to
-        // the current default set; later manual choices are left alone.
-        if (!getBoolean(PREF_SCREENSCAPE_CATALOGUE_20261129_KEY, false)) {
+        // Sun's December 2026 catalogue: `castel` (renamed from MONGO to MSBOX) failed DNS on its
+        // media host, while CAT (`scapeplus`) and ALS (`als`) now play cleanly alongside Sealx and
+        // Elite. Reset once to the verified default set; later manual choices are left alone.
+        if (!getBoolean(PREF_SCREENSCAPE_CATALOGUE_20261206_KEY, false)) {
             edit().apply {
                 putStringSet(PREF_SCREENSCAPE_SERVERS_KEY, RentaroExtractor.SCREENSCAPE_SERVER_DEFAULT)
-                putBoolean(PREF_SCREENSCAPE_CATALOGUE_20261129_KEY, true)
+                putBoolean(PREF_SCREENSCAPE_CATALOGUE_20261206_KEY, true)
             }.apply()
         }
 
@@ -802,54 +801,10 @@ class Rentaro :
             }.apply()
         }
 
-        // Keep zero-hit providers available in the pickers, but remove them once from existing
-        // selections as well as from fresh defaults. Subtracting only the tested zero-hit set
-        // preserves every other provider the user selected manually.
-        if (!getBoolean(PREF_NO_SOURCE_PROVIDERS_PRUNED_KEY, false)) {
-            val art = getStringSet(
-                PREF_NEXUS_PROVIDERS_KEY,
-                RentaroExtractor.NEXUS_PROVIDER_DEFAULT,
-            ).orEmpty() - RentaroExtractor.NEXUS_NO_SOURCE_PROVIDERS
-
-            edit().apply {
-                putStringSet(PREF_NEXUS_PROVIDERS_KEY, art)
-                putBoolean(PREF_NO_SOURCE_PROVIDERS_PRUNED_KEY, true)
-            }.apply()
-        }
-
-        // MbBlast (bkl-blast) was removed: every mbaccess.site host is dead at the CDN (Fastly
-        // "unknown domain"). Its replacement Multi-blue (bdxs) is added to existing selections
-        // once; the rest of the user's choice is left as it is.
-        if (!getBoolean(PREF_NEXUS_MBBLAST_SWAP_KEY, false)) {
-            val stored = getStringSet(PREF_NEXUS_PROVIDERS_KEY, null)
-            edit().apply {
-                if (stored != null) {
-                    putStringSet(PREF_NEXUS_PROVIDERS_KEY, stored - "bkl-blast" + "bdxs")
-                }
-                putBoolean(PREF_NEXUS_MBBLAST_SWAP_KEY, true)
-            }.apply()
-        }
-
-        // 4k-bkl and 4k-Hublink play now that their hub download pages are followed to the
-        // file, so they join existing Art selections once, as they do the fresh default.
-        if (!getBoolean(PREF_NEXUS_HUB_DIRECT_ADDED_KEY, false)) {
-            val stored = getStringSet(PREF_NEXUS_PROVIDERS_KEY, null)
-            edit().apply {
-                if (stored != null) {
-                    putStringSet(PREF_NEXUS_PROVIDERS_KEY, stored + "hdhub4u-direct" + "k4khdhub-direct")
-                }
-                putBoolean(PREF_NEXUS_HUB_DIRECT_ADDED_KEY, true)
-            }.apply()
-        }
-
-        // Providers found not playing on 26 September 2026 leave the defaults, and are removed
-        // once from existing selections too. Only the withdrawn names are subtracted, so any
-        // other hand-picked choice survives; a user can still re-enable them from the picker.
+        // Historical one-shot Art migrations (kept for installs upgrading across multiple releases
+        // before the December 2026 catalogue sync below).
         if (!getBoolean(PREF_NON_PLAYING_PRUNED_KEY, false)) {
             edit().apply {
-                getStringSet(PREF_NEXUS_PROVIDERS_KEY, null)?.let { stored ->
-                    putStringSet(PREF_NEXUS_PROVIDERS_KEY, stored - RentaroExtractor.NEXUS_RARELY_PLAYS)
-                }
                 getStringSet(PREF_CINEJOY_SERVERS_KEY, null)?.let { stored ->
                     val pruned = stored - RentaroExtractor.CINEJOY_OFFLINE_SERVERS
                     putStringSet(
@@ -861,20 +816,22 @@ class Rentaro :
             }.apply()
         }
 
-        // The Art backend's 10 October 2026 catalogue: the new providers that play join
-        // existing selections once, as they do the fresh default, and names the backend no
-        // longer advertises are dropped. The rest of the user's choice is left as it is.
-        if (!getBoolean(PREF_NEXUS_CATALOGUE_20261010_KEY, false)) {
+        // The Art backend's 6 December 2026 catalogue: drop dead and retired scrapers, uncheck
+        // upstream-blocked Vixo once, and opt existing selections into newly working Nitro,
+        // Mahalala, Icemango and AwsPly. Any later manual choices are left alone.
+        if (!getBoolean(PREF_NEXUS_CATALOGUE_20261206_KEY, false)) {
             val stored = getStringSet(PREF_NEXUS_PROVIDERS_KEY, null)
             edit().apply {
                 if (stored != null) {
                     val known = RentaroExtractor.nexusProviderValues().toSet()
+                    val synced = (stored.intersect(known) - "vixolity") +
+                        setOf("nitro", "mahalala", "icemango", "awsind")
                     putStringSet(
                         PREF_NEXUS_PROVIDERS_KEY,
-                        stored.intersect(known) + "xdownloader" + "purstream" + "vixolity" + "moviesdrive",
+                        synced.ifEmpty { RentaroExtractor.NEXUS_PROVIDER_DEFAULT },
                     )
                 }
-                putBoolean(PREF_NEXUS_CATALOGUE_20261010_KEY, true)
+                putBoolean(PREF_NEXUS_CATALOGUE_20261206_KEY, true)
             }.apply()
         }
 
@@ -1150,27 +1107,17 @@ class Rentaro :
         /** Prune the retired wing.st servers and opt their users into the verified replacements. */
         private const val PREF_CINEJOY_CATALOGUE_20261127_KEY = "pref_cinejoy_catalogue_20261127"
 
-        /** One-shot refresh of the stored Sun providers to the 29 November 2026 catalogue. */
-        private const val PREF_SCREENSCAPE_CATALOGUE_20261129_KEY = "pref_screenscape_catalogue_20261129"
+        /** One-shot refresh of the stored Sun providers to the 6 December 2026 catalogue. */
+        private const val PREF_SCREENSCAPE_CATALOGUE_20261206_KEY = "pref_screenscape_catalogue_20261206"
 
-        /** One-shot swap of the dead Art MbBlast for Multi-blue in stored selections. */
-        private const val PREF_NEXUS_MBBLAST_SWAP_KEY = "pref_nexus_mbblast_to_bdxs_v1"
-
-        /** One-shot addition of the hub-resolved 4k-bkl and 4k-Hublink to stored selections. */
-        private const val PREF_NEXUS_HUB_DIRECT_ADDED_KEY = "pref_nexus_hub_direct_added_v1"
-
-        /** One-shot removal of the providers found not playing in the 26 September 2026 retest. */
+        /** One-shot removal of non-playing CineJoy servers from existing selections. */
         private const val PREF_NON_PLAYING_PRUNED_KEY = "pref_non_playing_pruned_20260926"
 
-        /** One-shot sync of stored Art selections with the 10 October 2026 backend catalogue. */
-        private const val PREF_NEXUS_CATALOGUE_20261010_KEY = "pref_nexus_catalogue_20261010"
+        /** One-shot sync of stored Art selections with the 6 December 2026 backend catalogue. */
+        private const val PREF_NEXUS_CATALOGUE_20261206_KEY = "pref_nexus_catalogue_20261206"
 
         /** Legacy Wave migration marker, cleared with the removed nested setting. */
         private const val PREF_VIDFAST_SERVERS_RESET_KEY = "pref_vidfast_servers_bravo_v1"
-
-        /** One-shot pruning of providers with zero results in the 20 September 2026 matrix. */
-        private const val PREF_NO_SOURCE_PROVIDERS_PRUNED_KEY =
-            "pref_no_source_providers_pruned_20260920"
 
         /**
          * Servers added after the initial release, keyed by a one-shot marker.

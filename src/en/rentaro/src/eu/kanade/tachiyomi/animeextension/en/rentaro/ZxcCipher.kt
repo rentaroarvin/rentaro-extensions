@@ -4,7 +4,7 @@ package eu.kanade.tachiyomi.animeextension.en.rentaro
  * What ZxcStream's current main player (vidstuck.cc, Flux) keeps in its bundle: the passphrase its links are
  * sealed under and the wire names of its request fields.
  *
- * Read from the player's chunks on 28 November 2026. The token route requires an encrypted
+ * Read from the player's chunks on 6 December 2026. The token route requires an encrypted
  * copy of the media identity. The chunk file names are build hashes, so read them from the
  * player page's HTML (`/embed/movie/<tmdb id>`) and search for the patterns below.
  */
@@ -17,21 +17,25 @@ internal object ZxcCipher {
      */
     private const val LINK_PHRASE = "7f4c9e2a81d63b05c4f7a9e8126d3b50e1a8c7f23d9465ab0c6e9f1d4a7b832c"
 
-    // The field map (`\{id:"[0-9a-f]{20,32}",fToken:.*?latestDate:"[0-9a-f]+"\}`) the player builds
-    // every request from; the names are meaningless hex, so a rotation shows up as 400s. [TICKET] is the
-    // map's `token`, the field that carries the per-server value `/backend/boobs` hands out.
-    const val ID = "a7f39c821d604e5b9157b"
-    const val TIMESTAMP = "61d9a5274c8e3b2f8291e6"
-    const val TICKET = "c492f7a183d0e36c538a716d"
-    const val TITLE = "5e28c9147a0de29f3674b392a1"
-    const val YEAR = "b731e6c94f87f8341c306e"
-    const val SEASON = "d8427b5c82f957c3613e85b"
-    const val EPISODE = "91c6ea5d1f785c92346b713d"
-    const val PATH = "6b491e28392e7561a9384c"
-    const val MEDIA_TYPE = "c1306d28147a35632e816b"
-    const val DATE = "e1649139e5814b3027"
-    const val LATEST_DATE = "e95416ad739e5814b3027"
-    const val IMDB_ID = "f35a814265e871c4933a725f"
+    /** Token minting route and its encrypted-identity JSON key, rotated alongside the field map. */
+    const val TOKEN_ENDPOINT = "/backend/zzzzz"
+    const val TOKEN_IDENTITY_KEY = "pussy"
+
+    // The field map the player builds every request from; the names are meaningless hex, so a
+    // rotation shows up as 400s. [TICKET] is the map's `token`, the field that carries the
+    // per-route value [TOKEN_ENDPOINT] hands out.
+    const val ID = "f82a6d193c74e5b1082f"
+    const val TIMESTAMP = "a93d7e521c846b20f615"
+    const val TICKET = "e64b1a839d725c40f218"
+    const val TITLE = "c51f8a629d304e7b1526"
+    const val YEAR = "d87a2c419e635b08f174"
+    const val SEASON = "b42e9d718c536a20f861"
+    const val EPISODE = "7c31f5a829e604b17d62"
+    const val PATH = "9d62b4e8173a5c20f961"
+    const val MEDIA_TYPE = "a48e2c719d536b10f827"
+    const val DATE = "6f19a3d825e74b10c642"
+    const val LATEST_DATE = "c73b5e918a264d70f142"
+    const val IMDB_ID = "e25a8c419d736b02f154"
 
     /** The player sends a normal CryptoJS/OpenSSL envelope, not a URL-safe base64 string. */
     fun encryptFrontendToken(payload: String): String = ScreenscapeCipher.cryptoJsEncrypt(payload, LINK_PHRASE)
