@@ -1170,6 +1170,8 @@ class Rentaro :
             "pref_optin_wave_aki_20261128" to setOf("Wave", "Aki"),
             // The native v3 proof-of-work solver and the in-app Cloudflare gate restore Dave.
             "pref_optin_dave_pow_v3_solved_20261129" to setOf("Dave"),
+            // Vumeto shipped as "Gaia" in 16.16, on the same one-shot basis.
+            "pref_optin_gaia_20261206" to setOf("Gaia"),
         )
 
         /** Remove known failures once; a later deliberate manual opt-in is preserved. */

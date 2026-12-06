@@ -806,3 +806,35 @@ data class IshiCaptionDto(
     val label: String? = null,
     val file: String? = null,
 )
+
+// ============================== Vumeto DTOs ==============================
+
+/** `GET vumeto.live/api/config`: active player origin. */
+@Serializable
+internal data class VumetoConfigDto(
+    val embedOrigin: String? = null,
+)
+
+/** `GET player.vumeto.live/_player/resolve`: resolved stream list for one provider. */
+@Serializable
+internal data class VumetoResolveDto(
+    val sources: List<VumetoSourceDto> = emptyList(),
+)
+
+@Serializable
+internal data class VumetoSourceDto(
+    val url: String? = null,
+    val directUrl: String? = null,
+    val label: String? = null,
+    val quality: String? = null,
+    val language: String? = null,
+    val type: String? = null,
+    val subtitles: List<VumetoSubtitleDto> = emptyList(),
+)
+
+@Serializable
+internal data class VumetoSubtitleDto(
+    val url: String? = null,
+    val lang: String? = null,
+    val label: String? = null,
+)

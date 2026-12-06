@@ -74,6 +74,7 @@ class RentaroExtractor(
     private val sora by lazy { OneTouchTv(client, headers) }
     private val aki by lazy { HollyMovieHd(client, headers, challengeClient) }
     private val vidFast by lazy { VidFastClient(client, headers) }
+    private val gaia by lazy { Vumeto(client, headers) }
 
     /** True when the host's Cloudflare interceptor flagged an interactive browser challenge. */
     private fun Throwable.isCloudflareChallengeError(): Boolean {
@@ -194,12 +195,14 @@ class RentaroExtractor(
         val soraEnabled = SORA_NAME in enabledServers
         val akiEnabled = AKI_NAME in enabledServers
         val ishiEnabled = ISHI_NAME in enabledServers
+        val gaiaEnabled = GAIA_NAME in enabledServers
 
         // Emitted even when nothing is enabled: the contract asks for at least
         // one emission so the host can tell "none found" from "still working".
         if (!vidLinkEnabled && !nexusEnabled && !cineJoyEnabled &&
             !cineFlixEnabled && !vidFastEnabled && !screenscapeEnabled && !kissEnabled &&
-            !kotoEnabled && !haruEnabled && !fluxEnabled && !soraEnabled && !akiEnabled && !ishiEnabled
+            !kotoEnabled && !haruEnabled && !fluxEnabled && !soraEnabled && !akiEnabled &&
+            !ishiEnabled && !gaiaEnabled
         ) {
             send(emptyList())
             return@channelFlow
@@ -416,6 +419,18 @@ class RentaroExtractor(
                 } else {
                     try {
                         ishiVideos(tmdbId, seasonId, episodeId, isMovie, subLimit)
+                    } catch (_: IOException) {
+                        emptyList()
+                    }
+                }
+            },
+            // Vumeto resolves direct external streams by TMDB id using its embed session token.
+            {
+                if (!gaiaEnabled) {
+                    emptyList()
+                } else {
+                    try {
+                        gaia.videos(tmdbId, seasonId, episodeId, isMovie, subLimit)
                     } catch (_: IOException) {
                         emptyList()
                     }
@@ -4266,6 +4281,9 @@ class RentaroExtractor(
         private const val ISHI_API_BASE = "$ISHI_ORIGIN/api"
         private const val ISHI_SUBTITLE_BASE = "https://sub.vdrk.site/v2"
 
+        // Vumeto (vumeto.live / player.vumeto.live) answers by TMDB id with a session token.
+        private const val GAIA_NAME = Vumeto.SERVER_NAME
+
         private const val TMDB_API_BASE = "https://api.themoviedb.org/3"
 
         private class ScreenscapeServer(val key: String, val label: String, val note: String = "")
@@ -4689,6 +4707,7 @@ class RentaroExtractor(
             SORA_NAME,
             AKI_NAME,
             ISHI_NAME,
+            GAIA_NAME,
         )
 
         /**
@@ -4728,6 +4747,7 @@ class RentaroExtractor(
             SORA_NAME -> "Original"
             AKI_NAME -> "Original"
             ISHI_NAME -> "Original"
+            GAIA_NAME -> "Multi-Lang"
             else -> "Unknown"
         }
     }
