@@ -74,7 +74,7 @@ class RentaroExtractor(
     private val sora by lazy { OneTouchTv(client, headers) }
     private val aki by lazy { HollyMovieHd(client, headers, challengeClient) }
     private val vidFast by lazy { VidFastClient(client, headers) }
-    private val gaia by lazy { Vumeto(client, headers) }
+    private val gaia by lazy { Vumeto(client, headers, challengeClient) }
 
     /** True when the host's Cloudflare interceptor flagged an interactive browser challenge. */
     private fun Throwable.isCloudflareChallengeError(): Boolean {
@@ -431,7 +431,8 @@ class RentaroExtractor(
                 } else {
                     try {
                         gaia.videos(tmdbId, seasonId, episodeId, isMovie, subLimit)
-                    } catch (_: IOException) {
+                    } catch (e: IOException) {
+                        if (e.isCloudflareChallengeError()) throw e
                         emptyList()
                     }
                 }
@@ -4729,6 +4730,7 @@ class RentaroExtractor(
             CINEFLIX_NAME -> "browser verification may be required"
             SCREENSCAPE_NAME -> "browser verification may be required"
             HARU_NAME -> "interactive player verification required"
+            GAIA_NAME -> "browser verification may be required"
             else -> null
         }
 

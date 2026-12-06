@@ -838,3 +838,26 @@ internal data class VumetoSubtitleDto(
     val lang: String? = null,
     val label: String? = null,
 )
+
+/** `GET pp.animex.one/rest/api/sources`: resolved anime streams behind Vumeto's `aniembed` provider. */
+@Serializable
+internal data class AniembedSourcesDto(
+    val sources: List<AniembedSourceDto> = emptyList(),
+    val tracks: List<AniembedTrackDto>? = null,
+    val headers: Map<String, String>? = null,
+)
+
+@Serializable
+internal data class AniembedSourceDto(
+    val url: String? = null,
+    val quality: String? = null,
+    val type: String? = null,
+)
+
+@Serializable
+internal data class AniembedTrackDto(
+    val url: String? = null,
+    val lang: String? = null,
+    val label: String? = null,
+    val kind: String? = null,
+)
