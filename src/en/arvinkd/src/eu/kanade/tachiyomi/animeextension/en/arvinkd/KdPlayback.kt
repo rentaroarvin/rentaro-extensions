@@ -5,6 +5,9 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 internal const val KD_MEDIA_RELAY = "https://cdn.dramadizilerim.xyz"
 
+/** The relay the site's player falls back to for DramaBox files when the first one refuses. */
+internal const val KD_MEDIA_FALLBACK_RELAY = "https://hls-proxy-i4ic7.b-cdn.net"
+
 /**
  * ShortTV's HLS host refuses direct playback. Use the same relay path as KiligDrama's
  * browser player; its playlists also rewrite segment URLs through that relay.
@@ -40,4 +43,16 @@ internal suspend fun <T> resolveKdPlayback(
     }
     val refreshed = refresh?.invoke() ?: return emptyList()
     return resolve(refreshed)
+}
+
+/**
+ * Of the heights a source lists (`"720"`, `"1080"`, or written with a `p`), the sealed link for the one
+ * asked for, else the highest below it, else the lowest. With no height asked for, the highest.
+ */
+internal fun pickQualityLink(byQuality: Map<String, String>, preferred: Int?): String? {
+    val heights = byQuality.mapNotNull { (key, sealed) ->
+        key.trim().removeSuffix("p").toIntOrNull()?.let { it to sealed }
+    }.sortedBy { it.first }
+    val picked = heights.lastOrNull { preferred == null || it.first <= preferred } ?: heights.firstOrNull()
+    return picked?.second
 }

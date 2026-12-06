@@ -26,7 +26,9 @@ import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import okhttp3.Response
+import java.io.File
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 /**
  * KiligDrama (kiligdrama.com) aggregates short-drama sources behind one Next.js site. Catalogue,
@@ -200,7 +202,9 @@ class ArvinKd :
                 )
                 var resolved: List<Video> = emptyList()
                 for (entry in descriptor.entries()) {
-                    val link = KdCipher.open(entry.enc)
+                    val link = pickQualityLink(entry.encByQuality, preferences.qualityPref.toIntOrNull())
+                        ?.let(KdCipher::open)
+                        ?: KdCipher.open(entry.enc)
                     if (link == null) {
                         lastProblem = "a source link did not open (the site may have rotated its key)"
                         Log.w(TAG, "Could not unwrap ${entry.source ?: entry.type ?: "source"} link")
@@ -225,6 +229,10 @@ class ArvinKd :
      * source in the chain, then allows one descriptor refresh.
      */
     private fun resolve(link: String, subtitles: List<Track>): List<Video> {
+        // DramaBox's files are scrambled, which the site's own player puts right in the page and a media
+        // player cannot: it would play noise and end at once. So the file is fetched, put right and given
+        // to the player as a local file.
+        KdDramaBox.masterFor(link)?.let { master -> return dramaBox(link, master, subtitles) }
         val playbackUrl = kdMediaUrl(link)
         val videoHeaders = kdMediaHeaders(headers, baseUrl, playbackUrl)
         val probe = videoHeaders.newBuilder()
@@ -258,6 +266,77 @@ class ArvinKd :
             else -> listOf(Video(videoUrl = playbackUrl, videoTitle = "Video", headers = videoHeaders, subtitleTracks = subtitles))
         }
     }
+
+    /**
+     * A DramaBox file as a video: fetched whole (directly, then through the site's two relays, which
+     * want its `Origin` and `Referer`), its samples put right, and kept in the temp folder for the player.
+     * Nothing when no way of fetching it gave a video, so the next source in the chain is tried.
+     */
+    private fun dramaBox(link: String, master: String, subtitles: List<Track>): List<Video> {
+        val name = KdDramaBox.fileName(link) ?: return emptyList()
+        val site = headers.newBuilder()
+            .set("Origin", baseUrl)
+            .set("Referer", "$baseUrl/")
+            .set("Accept-Encoding", "identity")
+            .build()
+        val encoded = java.net.URLEncoder.encode(link, "UTF-8")
+        val attempts = listOf(
+            link to headers.newBuilder().set("Accept-Encoding", "identity").build(),
+            "$KD_MEDIA_RELAY/?url=$encoded" to site,
+            "$KD_MEDIA_FALLBACK_RELAY/?url=$encoded" to site,
+        )
+        val dir = KdDramaBox.cacheDir()
+        val part = File(dir, "$name.part")
+        val file = try {
+            attempts.firstNotNullOfOrNull { (address, attemptHeaders) -> download(address, attemptHeaders, part) }
+                ?.let { KdDramaBox.publish(it, dir, name, master) }
+        } catch (e: IOException) {
+            Log.w(TAG, "DramaBox file not usable: ${e.message}")
+            part.delete()
+            null
+        } ?: return emptyList()
+        val height = heightOf(link.substringBefore('?').substringAfterLast('/'))
+        return listOf(
+            Video(
+                videoUrl = file.toURI().toString(),
+                videoTitle = height?.let { "${it}p" } ?: "Video",
+                headers = headers,
+                subtitleTracks = subtitles,
+            ),
+        )
+    }
+
+    /** [address] saved to [part], or null when it did not answer with a video (a status, a page, too large). */
+    private fun download(address: String, requestHeaders: Headers, part: File): File? = try {
+        val patient = client.newBuilder().callTimeout(3, TimeUnit.MINUTES).build()
+        patient.newCall(GET(address, requestHeaders)).execute().use { response ->
+            // Keep signed URLs and their tokens out of logs.
+            Log.i(TAG, "DramaBox fetch HTTP ${response.code}: ${response.request.url.host}")
+            val body = response.body
+            if (!response.isSuccessful || body.contentLength() > KdDramaBox.MAX_BYTES) return@use null
+            var written = 0L
+            var head = ByteArray(0)
+            part.parentFile?.mkdirs()
+            part.outputStream().use { out ->
+                val buffer = ByteArray(64 * 1024)
+                body.byteStream().use { input ->
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        if (written == 0L) head = buffer.copyOf(minOf(read, 16))
+                        written += read
+                        if (written > KdDramaBox.MAX_BYTES) return@use null
+                        out.write(buffer, 0, read)
+                    }
+                }
+            }
+            val text = String(head, Charsets.ISO_8859_1).trimStart()
+            if (written == 0L || text.startsWith("<") || text.startsWith("{")) null else part
+        }
+    } catch (e: IOException) {
+        Log.w(TAG, "DramaBox fetch failed: ${e.javaClass.simpleName}")
+        null
+    }.also { if (it == null) part.delete() }
 
     private fun subtitleLabel(language: String?): String = when {
         language.isNullOrBlank() -> "Subtitles"

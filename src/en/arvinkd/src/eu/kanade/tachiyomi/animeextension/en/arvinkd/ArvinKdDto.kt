@@ -36,6 +36,8 @@ data class ChainEntryDto(
     // Which player branch the site uses for it: "dramawave", "mp4", ...
     val type: String? = null,
     val source: String? = null,
+    // The same file at other heights, each wrapped like [enc] (DramaBox lists "720" and "1080").
+    val encByQuality: Map<String, String> = emptyMap(),
 )
 
 @Serializable
