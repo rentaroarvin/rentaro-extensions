@@ -65,9 +65,21 @@ class Rentaro :
     override val lang = "en"
     override val supportsLatest = true
 
+    // Fallback to DNS-over-HTTPS only when the device's resolver fails or sinkholes a host.
+    private val dohDns by lazy { DohFallbackDns() }
+    private val extractorClient by lazy { client.newBuilder().dns(dohDns).build() }
+
     // Older compatible hosts still keep a separate Cloudflare-aware client.
     @Suppress("DEPRECATION")
-    private val extractor by lazy { RentaroExtractor(client, headers, challengeClient = { network.cloudflareClient }) }
+    private val extractorChallengeClient by lazy { network.cloudflareClient.newBuilder().dns(dohDns).build() }
+
+    private val extractor by lazy {
+        RentaroExtractor(
+            extractorClient,
+            headers,
+            challengeClient = { extractorChallengeClient },
+        )
+    }
 
     // ============================== Popular ===============================
     override fun popularAnimeRequest(page: Int): Request = GET(tabUrl(preferences.popularListPref, PREF_POPULAR_DEFAULT, page))
