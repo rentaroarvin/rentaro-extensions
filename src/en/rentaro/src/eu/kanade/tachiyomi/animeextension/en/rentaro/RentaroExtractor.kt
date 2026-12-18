@@ -719,15 +719,18 @@ class RentaroExtractor(
             .mapNotNull { (label, entry) ->
                 val videoUrl = entry.url?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
                 val quality = if (label.all(Char::isDigit)) "${label}p" else label
-                val entryHeaders = when {
-                    entry.headers.isNotEmpty() -> Headers.Builder()
-                        .apply { entry.headers.forEach { (name, value) -> set(name, value) } }
-                        .build()
-                    videoUrl.contains(VIDLINK_CDN_HOST, ignoreCase = true) -> headers.newBuilder()
+                val entryHeaders = if (videoUrl.contains(VIDLINK_CDN_HOST, ignoreCase = true)) {
+                    headers.newBuilder()
                         .set("Referer", "$VIDLINK_CDN_ORIGIN/")
                         .set("Origin", VIDLINK_CDN_ORIGIN)
                         .build()
-                    else -> Headers.Builder().build()
+                } else {
+                    Headers.Builder().apply {
+                        entry.headers.forEach { (name, value) -> set(name, value) }
+                        // The player appends its own browser User-Agent after these headers, and
+                        // the CDN reads only the first one; a Mozilla agent gets 428.
+                        if (get("User-Agent") == null) set("User-Agent", VIDLINK_PROGRESSIVE_UA)
+                    }.build()
                 }
                 Video(
                     videoUrl = videoUrl,
@@ -4472,6 +4475,7 @@ class RentaroExtractor(
          */
         private const val VIDLINK_CDN_ORIGIN = "https://filmboom.top"
         private const val VIDLINK_CDN_HOST = "filmboom.top"
+        private const val VIDLINK_PROGRESSIVE_UA = "okhttp/4.12.0"
 
         // Nexus is an independent backend (web.nxsha.app). Encrypted API, no
         // external decryption service needed.
