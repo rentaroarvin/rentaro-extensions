@@ -99,6 +99,7 @@ internal class VidFastClient(
         val manifestHash: String,
         val packageId: String,
         val serverPublicKey: ECPublicKey,
+        val extraHeaders: Map<String, String> = emptyMap(),
     )
 
     private data class SectionDescriptor(
@@ -122,10 +123,11 @@ internal class VidFastClient(
         val material = extractMaterial(html) ?: return null
         val webpackPath = WEBPACK_PATH_REGEX.find(html)?.groupValues?.get(1) ?: return null
         val pagePath = PAGE_PATH_REGEX.find(html)?.groupValues?.get(1) ?: return null
+        val candidateChunks = extractCandidateChunks(html, pagePath)
 
         val cacheKey = "$webpackPath|$pagePath|$artifact"
         val config = artifactCache[cacheKey]
-            ?: loadArtifactConfig(webpackPath, pagePath, artifact, material)
+            ?: loadArtifactConfig(webpackPath, pagePath, candidateChunks, artifact, material)
                 ?.also { artifactCache[cacheKey] = it }
             ?: return null
 
@@ -189,20 +191,36 @@ internal class VidFastClient(
     private suspend fun loadArtifactConfig(
         webpackPath: String,
         pagePath: String,
+        candidateChunks: List<String>,
         artifact: String,
         material: LongArray,
     ): ArtifactConfig? {
-        val pageJs = fetchScript(pagePath)
         val webpackJs = fetchScript(webpackPath)
+        val searchPaths = buildList {
+            add(pagePath)
+            candidateChunks.forEach { if (it != pagePath) add(it) }
+        }
 
-        val artIdx = pageJs.indexOf(artifact)
-        if (artIdx < 0) return null
-        val window = pageJs.substring(artIdx, minOf(pageJs.length, artIdx + 400))
+        var loaderJs: String? = null
+        var artIdx = -1
+        for (path in searchPaths) {
+            val js = runCatching { fetchScript(path) }.getOrNull() ?: continue
+            val idx = js.indexOf(artifact)
+            if (idx >= 0) {
+                loaderJs = js
+                artIdx = idx
+                break
+            }
+        }
+        val mapJs = loaderJs ?: return null
+        val window = mapJs.substring(artIdx, minOf(mapJs.length, artIdx + 400))
         val promiseBlock = PROMISE_ALL_REGEX.find(window)?.groupValues?.get(1) ?: return null
         val chunkId = CHUNK_IMPORT_REGEX.findAll(promiseBlock).lastOrNull()?.groupValues?.get(1) ?: return null
 
-        val hashMatch = Regex("""(?<![0-9A-Za-z_$])$chunkId:"([a-f0-9]+)"""").find(webpackJs) ?: return null
-        val chunkPath = "/_next/static/chunks/$chunkId.${hashMatch.groupValues[1]}.js"
+        val hashMatch = Regex("""(?<![0-9A-Za-z_$])$chunkId:"([a-f0-9]+)"""").find(webpackJs)
+        val chunkPath = hashMatch?.let { "/_next/static/chunks/$chunkId.${it.groupValues[1]}.js" }
+            ?: candidateChunks.firstOrNull { it.startsWith("/_next/static/chunks/$chunkId.") }
+            ?: return null
         val chunkJs = fetchScript(chunkPath)
 
         val mcIdx = chunkJs.indexOf(".mc)(")
@@ -239,15 +257,20 @@ internal class VidFastClient(
 
         val muEnd = postMc.indexOf(",3e4", muCallIdx).takeIf { it > muCallIdx }
             ?: minOf(postMc.length, muCallIdx + 800)
-        val muStrings = QUOTED_STRING_REGEX.findAll(postMc.substring(muCallIdx, muEnd))
+        val muSlice = postMc.substring(muCallIdx, muEnd)
+        val muStrings = QUOTED_STRING_REGEX.findAll(muSlice)
             .map { decodeJsonString(it.value) }
             .toList()
         val bindingId = muStrings.firstOrNull { BINDING_ID_REGEX.matches(it) } ?: return null
         val bindingIdx = muStrings.indexOf(bindingId)
         val buildId = muStrings.getOrNull(bindingIdx + 1)?.takeIf { it.length >= 16 } ?: return null
         val apiBase = muStrings.firstOrNull { it.startsWith("/") } ?: return null
-        val postIdx = muStrings.indexOf("POST")
-        val vmKeyEndpoint = muStrings.getOrNull(postIdx + 1)?.takeIf { it.isNotBlank() } ?: "vm-key-v2"
+        val extraHeaders = parseMuExtraHeaders(muSlice)
+        val vmKeyEndpoint = VM_KEY_CALL_REGEX.find(postMc)?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
+            ?: MU_ENDPOINT_ARRAY_REGEX.find(muSlice)?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
+            ?: muStrings.getOrNull(muStrings.indexOf("POST") + 1)
+                ?.takeIf { it.isNotBlank() && it !in extraHeaders }
+            ?: "vm-key-v2"
 
         val rxCallIdx = postMc.indexOf(".RX)(")
         if (rxCallIdx < 0) return null
@@ -268,7 +291,42 @@ internal class VidFastClient(
             manifestHash = manifestHash,
             packageId = packageId,
             serverPublicKey = serverPublicKey,
+            extraHeaders = extraHeaders,
         )
+    }
+
+    /** Extracts static extra headers (e.g. `X-Csrf-Token`) passed as the 7th element of `.MU)([...])`. */
+    private fun parseMuExtraHeaders(muSlice: String): Map<String, String> {
+        val postPos = muSlice.indexOf("\"POST\"")
+        if (postPos < 0) return emptyMap()
+        val objStart = muSlice.indexOf('{', postPos)
+        if (objStart < 0) return emptyMap()
+        val objEnd = muSlice.indexOf('}', objStart)
+        if (objEnd < 0) return emptyMap()
+        val body = muSlice.substring(objStart + 1, objEnd)
+        val out = linkedMapOf<String, String>()
+        HEADER_PAIR_REGEX.findAll(body).forEach { m ->
+            val key = decodeJsonString("\"${m.groupValues[1]}\"")
+            val value = decodeJsonString("\"${m.groupValues[2]}\"")
+            if (key.isNotBlank() && value.isNotBlank()) out[key] = value
+        }
+        return out
+    }
+
+    private fun extractCandidateChunks(html: String, pagePath: String): List<String> {
+        val seen = linkedSetOf<String>()
+        seen += pagePath
+        HTML_CHUNK_REGEX.findAll(html)
+            .map { it.groupValues[1] }
+            .filterNot { path ->
+                "webpack-" in path ||
+                    "polyfills-" in path ||
+                    "main-app-" in path ||
+                    "framework-" in path ||
+                    "/app/layout-" in path
+            }
+            .forEach { seen += it }
+        return seen.toList()
     }
 
     private suspend fun fetchScript(path: String): String = scriptCache[path] ?: client.newCall(
@@ -516,7 +574,7 @@ internal class VidFastClient(
         }
         val requestBodyString = canonicalJson(JsonObject(signedMap))
         val requestUrl = "$ORIGIN${session.config.apiBase}/$endpoint"
-        val postHeaders = apiHeaders(session.pageUrl)
+        val postHeaders = apiHeaders(session.pageUrl, session.config.extraHeaders)
 
         val responseText = postWithEarlyRetry(requestUrl, postHeaders, requestBodyString) ?: return null
         val envelope = runCatching { json.parseToJsonElement(responseText).jsonObject }.getOrNull() ?: return null
@@ -579,11 +637,12 @@ internal class VidFastClient(
         .set("Referer", "$ORIGIN/")
         .build()
 
-    private fun apiHeaders(referer: String): Headers = baseHeaders.newBuilder()
+    private fun apiHeaders(referer: String, extraHeaders: Map<String, String> = emptyMap()): Headers = baseHeaders.newBuilder()
         .removeAll("X-Requested-With")
         .set("Accept", "application/json, */*; q=0.1")
         .set("Origin", ORIGIN)
         .set("Referer", referer)
+        .apply { extraHeaders.forEach { (k, v) -> set(k, v) } }
         .build()
 
     // ======================== Crypto & Encoding Helpers ========================
@@ -838,6 +897,7 @@ internal class VidFastClient(
         private val MATERIAL_REGEX = Regex("""\\?"material\\?":\[([0-9,\s]+)]""")
         private val WEBPACK_PATH_REGEX = Regex("""(/_next/static/chunks/webpack-[a-f0-9]+\.js)""")
         private val PAGE_PATH_REGEX = Regex("""(/_next/static/chunks/app/(?:movie|tv)/[^"'\\]+page-[a-f0-9]+\.js)""")
+        private val HTML_CHUNK_REGEX = Regex("""(/_next/static/chunks/[^"'\\]+\.js)""")
         private val PROMISE_ALL_REGEX = Regex("""Promise\.all\(\[([^\]]+)]\)""")
         private val CHUNK_IMPORT_REGEX = Regex("""\.e\((\d+)\)""")
         private val DECODER_FN_REGEX = Regex("""function\s+([A-Za-z_$][A-Za-z0-9_$]*)\(""")
@@ -845,6 +905,9 @@ internal class VidFastClient(
         private val FOR_COL_REGEX = Regex("""for\(let\s+([A-Za-z_$][A-Za-z0-9_$]*)=0;""")
         private val MASK_EXPR_REGEX = Regex("""let\s+[A-Za-z_$][A-Za-z0-9_$]*=([^;]+?)&65535\b""")
         private val QUOTED_STRING_REGEX = Regex(""""(?:\\.|[^"\\])*"""")
+        private val HEADER_PAIR_REGEX = Regex("""\[?"((?:\\.|[^"\\])+)"\]?\s*:\s*"((?:\\.|[^"\\])*)"""")
+        private val VM_KEY_CALL_REGEX = Regex("""\(\s*"([A-Za-z0-9._~-]{4,160})"\s*,\s*"vm-key"\s*,""")
+        private val MU_ENDPOINT_ARRAY_REGEX = Regex("""\}\s*,\s*\[\s*"([A-Za-z0-9._~-]{4,160})"""")
         private val JWK_X_REGEX = Regex("""\[?"x"]?\s*:\s*"([^"]+)"""")
         private val JWK_Y_REGEX = Regex("""\[?"y"]?\s*:\s*"([^"]+)"""")
         private val BINDING_ID_REGEX = Regex("""^[A-Za-z0-9_-]{22}$""")

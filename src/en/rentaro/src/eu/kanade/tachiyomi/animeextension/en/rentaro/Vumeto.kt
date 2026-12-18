@@ -496,6 +496,8 @@ internal class Vumeto(
             ?.trim()
             ?.takeIf { it.isNotEmpty() && !it.equals("Original", ignoreCase = true) }
 
+        val mediaHeaders = mediaHeadersFor(mediaUrl)
+
         if (isHls) {
             val fallbackQuality = normaliseQuality(source.quality ?: source.label ?: "Auto")
             val expanded = runCatching {
@@ -517,8 +519,8 @@ internal class Vumeto(
                         )
                     },
                     subtitleList = subtitles,
-                    masterHeaders = headers,
-                    videoHeaders = headers,
+                    masterHeaders = mediaHeaders,
+                    videoHeaders = mediaHeaders,
                 )
             }.getOrDefault(emptyList())
             if (expanded.isNotEmpty()) return expanded
@@ -527,7 +529,7 @@ internal class Vumeto(
                 Video(
                     videoUrl = mediaUrl,
                     videoTitle = formatLabel(provider.label, fallbackQuality, language, "HLS", hevc, subtitles.size),
-                    headers = headers,
+                    headers = mediaHeaders,
                     subtitleTracks = subtitles,
                 ),
             )
@@ -539,10 +541,23 @@ internal class Vumeto(
             Video(
                 videoUrl = mediaUrl,
                 videoTitle = formatLabel(provider.label, quality, language, container, hevc, subtitles.size),
-                headers = headers,
+                headers = mediaHeaders,
                 subtitleTracks = subtitles,
             ),
         )
+    }
+
+    /**
+     * `hakunaymatata.com` (Orion / `moviebox-0930`) answers HTTP 428 to `Mozilla/` user agents
+     * and HTTP 429 when a site Referer is sent; a bare non-browser User-Agent gets HTTP 206.
+     */
+    private fun mediaHeadersFor(url: String): Headers {
+        val host = url.toHttpUrlOrNull()?.host.orEmpty()
+        return if (host == HAKUNA_HOST || host.endsWith(".$HAKUNA_HOST")) {
+            Headers.Builder().set("User-Agent", HAKUNA_UA).build()
+        } else {
+            headers
+        }
     }
 
     /** Prefers `directUrl`, then an external non-relay `url`; drops `/media/` player-only relays. */
@@ -621,6 +636,8 @@ internal class Vumeto(
         private const val ANIEMBED_PROVIDER_ID = "aniembed"
         private const val ANIEMBED_ORIGIN = "https://aniembed.se"
         private const val ANIEMBED_API_ORIGIN = "https://pp.animex.one"
+        private const val HAKUNA_HOST = "hakunaymatata.com"
+        private const val HAKUNA_UA = "okhttp/4.12.0"
 
         private val NO_CACHE = CacheControl.Builder().noCache().noStore().build()
         private val HEVC_PATH_REGEX = Regex("""/(?:h265|hevc)/""", RegexOption.IGNORE_CASE)

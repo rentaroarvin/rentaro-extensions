@@ -861,6 +861,26 @@ class Rentaro :
             }.apply()
         }
 
+        // 18 December 2026 refresh: prune Art scrapers that no longer return playable streams
+        // (while ensuring fixed Mahalala is on) and prune dead Miro/Austin once.
+        if (!getBoolean(PREF_PROVIDERS_REFRESH_20261218_KEY, false)) {
+            val storedArt = getStringSet(PREF_NEXUS_PROVIDERS_KEY, null)
+            val storedMiro = getStringSet(PREF_MIRO_PROVIDERS_KEY, null)
+            edit().apply {
+                if (storedArt != null) {
+                    val synced = (storedArt.intersect(RentaroExtractor.NEXUS_PROVIDER_DEFAULT) + "mahalala")
+                        .ifEmpty { RentaroExtractor.NEXUS_PROVIDER_DEFAULT }
+                    putStringSet(PREF_NEXUS_PROVIDERS_KEY, synced)
+                }
+                if (storedMiro != null) {
+                    val prunedMiro = (storedMiro - "austin")
+                        .ifEmpty { RentaroExtractor.MIRO_PROVIDER_DEFAULT }
+                    putStringSet(PREF_MIRO_PROVIDERS_KEY, prunedMiro)
+                }
+                putBoolean(PREF_PROVIDERS_REFRESH_20261218_KEY, true)
+            }.apply()
+        }
+
         return this
     }
 
@@ -1134,6 +1154,9 @@ class Rentaro :
         private const val PREF_MIRO_PROVIDERS_KEY = "pref_miro_providers"
 
         private const val PREF_MIRO_ENGLISH_DEFAULT_KEY = "pref_miro_english_default_20261218"
+
+        /** One-shot pruning of non-playing Art scrapers and dead Miro/Austin (18 Dec 2026). */
+        private const val PREF_PROVIDERS_REFRESH_20261218_KEY = "pref_providers_refresh_20261218"
 
         /**
          * One-shot marker for resetting the Art provider selection to the

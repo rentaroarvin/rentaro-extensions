@@ -2558,7 +2558,7 @@ class RentaroExtractor(
         val referer = if (type == "movie") "$FLUX_ORIGIN/embed/movie/$tmdbId" else "$FLUX_ORIGIN/embed/tv/$tmdbId/$season/$episode"
     }
 
-    private class FluxToken(val value: String, val timestamp: String)
+    private class FluxToken(val value: String, val timestamp: String, val sessionId: String? = null)
 
     private class FluxLink(val server: String, val url: String, val height: Int?, val type: String)
 
@@ -2597,6 +2597,7 @@ class RentaroExtractor(
             addQueryParameter(ZxcCipher.PATH, FLUX_DETAILS_PATH)
             addQueryParameter(ZxcCipher.TIMESTAMP, detailsToken.timestamp)
             addQueryParameter(ZxcCipher.TICKET, detailsToken.value)
+            detailsToken.sessionId?.let { addQueryParameter("sessionId", it) }
             if (season != null && episode != null) {
                 addQueryParameter(ZxcCipher.SEASON, season.toString())
                 addQueryParameter(ZxcCipher.EPISODE, episode.toString())
@@ -2778,7 +2779,8 @@ class RentaroExtractor(
             }
             val token = reply?.token?.takeIf { it.isNotBlank() }
             val timestamp = reply?.ts?.contentOrNull?.takeIf { it.isNotBlank() }
-            if (token != null && timestamp != null) return FluxToken(token, timestamp)
+            val sessionId = reply?.sessionId?.takeIf { it.isNotBlank() }
+            if (token != null && timestamp != null) return FluxToken(token, timestamp, sessionId)
         }
         return null
     }
@@ -2790,6 +2792,7 @@ class RentaroExtractor(
         addQueryParameter(ZxcCipher.MEDIA_TYPE, media.type)
         addQueryParameter(ZxcCipher.TIMESTAMP, token.timestamp)
         addQueryParameter(ZxcCipher.TICKET, token.value)
+        token.sessionId?.let { addQueryParameter("sessionId", it) }
         addQueryParameter(ZxcCipher.TITLE, media.title)
         addQueryParameter(ZxcCipher.YEAR, media.year)
         addQueryParameter(ZxcCipher.DATE, media.date)
@@ -2941,6 +2944,7 @@ class RentaroExtractor(
             val captions = async { ishiSubtitles(path, subLimit) }
             val reply = client.newCall(GET("$ISHI_API_BASE/$path", ishiHeaders)).awaitSuccess().parseAs<JsonObject>()
             val streams = reply.mapNotNull { (name, element) ->
+                if (name in ISHI_SKIPPED_SERVERS) return@mapNotNull null
                 // A slot is an object, but the player skips anything else rather than fail, so do the same.
                 val source = runCatching { element.parseAs<IshiSourceDto>() }.getOrNull() ?: return@mapNotNull null
                 if (!source.type.equals("hls", ignoreCase = true)) return@mapNotNull null
@@ -3600,7 +3604,14 @@ class RentaroExtractor(
 
     /** Direct-file hosts whose links are worth a byte probe before they are listed. */
     private fun needsMediaProbe(candidate: NexusCandidate): Boolean {
-        if (candidate.type.equals("hls", true) || candidate.type.equals("m3u8", true)) return false
+        if (candidate.type.equals("hls", true) ||
+            candidate.type.equals("m3u8", true) ||
+            candidate.type.equals("dash", true) ||
+            candidate.type.equals("mpd", true) ||
+            ".mpd" in candidate.url.lowercase()
+        ) {
+            return false
+        }
         val host = candidate.url.toHttpUrlOrNull()?.host ?: return false
         return host.endsWith("workers.dev") || host.endsWith("googleusercontent.com")
     }
@@ -4318,6 +4329,9 @@ class RentaroExtractor(
         private const val ISHI_API_BASE = "$ISHI_ORIGIN/api"
         private const val ISHI_SUBTITLE_BASE = "https://sub.vdrk.site/v2"
 
+        /** Vidrock slots that wrap MPEG-TS segments behind fake PNG/WebP headers native players reject. */
+        private val ISHI_SKIPPED_SERVERS = setOf("Nova")
+
         // Vumeto (vumeto.live / player.vumeto.live) answers by TMDB id with a session token.
         private const val GAIA_NAME = Vumeto.SERVER_NAME
 
@@ -4424,11 +4438,12 @@ class RentaroExtractor(
         /**
          * The VidFast servers queried, so no nested setting is needed.
          *
-         * Verified live on 6 December 2026 across movies, TV and anime: vRapid delivers 4K/1080p
-         * HLS, Bravo delivers 1080p HLS, vBlaze delivers 4K on select titles, and Cobra is enabled
-         * alongside them. Delta returned no sources on every tested title and is left out.
+         * Verified live on 18 December 2026 across movies, TV, anime, and K-Drama: vRapid delivers
+         * 4K/1080p HLS, Bravo delivers 1080p HLS, and vBlaze delivers 4K/1080p on select titles.
+         * Cobra returned HTML error bodies in place of media segments and Delta returned no sources,
+         * so both are left out.
          */
-        private val VIDFAST_SERVERS = setOf("vRapid", "vBlaze", "Cobra", "Bravo")
+        private val VIDFAST_SERVERS = setOf("vRapid", "vBlaze", "Bravo")
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val CINEJOY_REQUEST_MEDIA_TYPE = "text/plain; charset=utf-8".toMediaType()
@@ -4442,16 +4457,18 @@ class RentaroExtractor(
          */
         val CINEJOY_SERVERS: List<String> = listOf(
             "Light",
+            "Lisbon",
             "Nebula",
             "Sirius",
             "Polaris",
         )
 
         /**
-         * Sirius returned no streams in the 27 November 2026 movie/TV check. It remains
-         * selectable, but a server advertised as "ok" is not enough to enable it by default.
+         * Sirius and Lisbon returned no playable streams in the 18 December 2026 matrix check
+         * (Lisbon returned 404 on K-Drama and empty elsewhere). Both remain selectable, but a
+         * server advertised as "ok" is not enough to enable it by default.
          */
-        val CINEJOY_OFFLINE_SERVERS: Set<String> = setOf("Sirius")
+        val CINEJOY_OFFLINE_SERVERS: Set<String> = setOf("Lisbon", "Sirius")
 
         val CINEJOY_SERVER_DEFAULT: Set<String> = CINEJOY_SERVERS.toSet() - CINEJOY_OFFLINE_SERVERS
 
@@ -4459,13 +4476,13 @@ class RentaroExtractor(
         fun migrateCineJoyServers(selected: Set<String>): Set<String> {
             if (selected.isEmpty()) return emptySet()
             val known = selected.intersect(CINEJOY_SERVERS.toSet())
-            val hadRetired = selected.any { it in setOf("Lisbon", "Solara", "Athens", "Castle", "Sakura") }
+            val hadRetired = selected.any { it in setOf("Solara", "Athens", "Castle", "Sakura") }
             return if (hadRetired) known + CINEJOY_SERVER_DEFAULT else known
         }
 
         /** Entry labels for the CineJoy server preference, ordered as the list is. */
         fun cineJoyServerEntries(): List<String> = CINEJOY_SERVERS.map { server ->
-            val label = if (server in setOf("Light", "Sirius")) "$server (US, 4K)" else "$server (US)"
+            val label = if (server in setOf("Light", "Lisbon", "Sirius")) "$server (US, 4K)" else "$server (US)"
             if (server in CINEJOY_OFFLINE_SERVERS) "$label - no video when tested" else label
         }
 
@@ -4663,27 +4680,32 @@ class RentaroExtractor(
         )
 
         /**
-         * Working scrapers enabled out of the box, each verified on 6 December 2026.
+         * Working scrapers enabled out of the box, each verified on 18 December 2026 across
+         * Western movies, Western series, anime, and K-Drama.
          *
-         * Nitro recovered and now serves playable HLS across movies, TV and anime; Mahalala and
-         * Icemango are new live Nexus scrapers verified through to playable media bytes; AwsPly
-         * and 4k-bk play on matched titles; Ophm returns live m3u8 playlists (CDN may be
-         * region-dependent).
+         * The remaining scrapers (`icemango`, `k4khdhub`, `k4khdhub-direct`, `moviesdrive`,
+         * `hdhub4u-direct`, `hdhub4u`, `ophim`, `awsind`) returned no playable sources or
+         * hit Google Drive quota/403/429 limits when tested; they remain selectable off by default.
          */
         val NEXUS_PROVIDER_DEFAULT: Set<String> = setOf(
-            "castle", // CastVid - HLS across movies, TV and anime
-            "mahalala", // Mahalala - 1080p MP4
-            "icemango", // Icemango - 1080p HLS across movies and anime
-            "nitro", // Nitro - HLS across movies, TV and anime
-            "streamflix", // StremFx - MKV across movies, TV and anime
-            "purstream", // PureWave - HLS across movies, TV and anime
-            "k4khdhub", // 4k-Hub - MKV across movies, TV and anime
-            "k4khdhub-direct", // 4k-Hublink - MKV via hub pages across movies, TV and anime
-            "moviesdrive", // MD-4K - MKV across movies, TV and anime
-            "hdhub4u-direct", // 4k-bkl - MKV via hub pages on movies
-            "hdhub4u", // 4k-bk - HLS/MKV on matched titles
-            "ophim", // Ophm - HLS playlists
-            "awsind", // AwsPly - 1080p on matched titles
+            "castle", // CastVid - HLS across movies, TV, anime, and K-Drama
+            "mahalala", // Mahalala - 1080p HEVC DASH across movies, TV, anime, and K-Drama
+            "nitro", // Nitro - HLS across movies, anime, and K-Drama
+            "streamflix", // StremFx - MKV across all 5 categories
+            "purstream", // PureWave - HLS across TV and anime
+        )
+
+        /** Scrapers whose hubcloud/R2 mirrors consistently failed with 403 quota/429 when tested. */
+        private val NEXUS_QUOTA_BLOCKED = setOf("k4khdhub", "k4khdhub-direct")
+
+        /** Scrapers that returned no sources across all 5 test categories on 18 December 2026. */
+        private val NEXUS_NO_VIDEO = setOf(
+            "icemango",
+            "moviesdrive",
+            "hdhub4u-direct",
+            "hdhub4u",
+            "ophim",
+            "awsind",
         )
 
         /**
@@ -4715,6 +4737,8 @@ class RentaroExtractor(
         fun nexusProviderEntries(): List<String> = NEXUS_PROVIDERS.map { provider ->
             val note = when {
                 provider.scraper in NEXUS_PROVIDER_DEFAULT -> ""
+                provider.scraper in NEXUS_QUOTA_BLOCKED -> " - quota / host blocked when tested"
+                provider.scraper in NEXUS_NO_VIDEO -> " - no video when tested"
                 provider.scraper in NEXUS_UPSTREAM_BLOCKED -> " - host refuses playback"
                 provider.scraper in NEXUS_CHALLENGE_REQUIRED -> " - challenge required"
                 provider.scraper in NEXUS_COOKIE_REQUIRED -> " - needs a Febbox login"

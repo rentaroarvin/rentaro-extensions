@@ -665,12 +665,13 @@ data class FluxDetailsDto(
     val imdbId: String? = null,
 )
 
-/** `/backend/boobs`: the token a sources request is made under. */
+/** Token minting response carrying the per-route ticket, timestamp, and session id. */
 @Serializable
 data class FluxTokenDto(
     val token: String? = null,
     // Milliseconds. Read as a primitive so a number and a quoted number are both taken.
     val ts: JsonPrimitive? = null,
+    val sessionId: String? = null,
 )
 
 /** `/backend/servers/<server>`. Each link is sealed; see [ZxcCipher]. */

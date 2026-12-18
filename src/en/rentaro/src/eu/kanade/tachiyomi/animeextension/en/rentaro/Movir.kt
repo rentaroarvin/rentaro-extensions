@@ -1000,7 +1000,7 @@ internal class Movir(
             MovirProvider("lari", "Lari", ProviderKind.LARI, note = "In-app page"),
             MovirProvider("cinemaos", "Cinemaos", ProviderKind.CINEMAOS, note = "MP4 / HLS"),
             MovirProvider("portland", "Portland", ProviderKind.VIDY),
-            MovirProvider("austin", "Austin", ProviderKind.VIDY, qualityFilter = "English"),
+            MovirProvider("austin", "Austin", ProviderKind.VIDY, qualityFilter = "English", defaultEnabled = false, note = "no video when tested"),
             MovirProvider("dallas", "Dallas", ProviderKind.VIDY),
             MovirProvider("munich", "Munich", ProviderKind.VIDY, audioLanguage = "German", queryLanguage = "german", defaultEnabled = false, note = "German audio"),
             MovirProvider("berlin", "Berlin", ProviderKind.VIDY, audioLanguage = "German", defaultEnabled = false, note = "German audio"),
