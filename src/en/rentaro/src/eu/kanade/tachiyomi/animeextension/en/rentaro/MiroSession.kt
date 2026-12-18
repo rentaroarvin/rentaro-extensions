@@ -110,6 +110,44 @@ internal object MiroSession {
         "  }" +
         "})();"
 
+    /**
+     * Keeps the hidden view quiet. The players start on their own and the view has no visible
+     * surface to mute, so every media element is held at muted / volume 0, including ones
+     * created later and ones inside same-origin frames.
+     */
+    private const val SILENT_PATCH = "(function() {" +
+        "  if (window.__miroQuiet) return;" +
+        "  window.__miroQuiet = true;" +
+        "  try {" +
+        "    var proto = HTMLMediaElement.prototype;" +
+        "    var play = proto.play;" +
+        "    proto.play = function() { try { this.muted = true; this.volume = 0; } catch (e) {} return play.apply(this, arguments); };" +
+        "    var desc = Object.getOwnPropertyDescriptor(proto, 'muted');" +
+        "    if (desc && desc.set) {" +
+        "      Object.defineProperty(proto, 'muted', {" +
+        "        configurable: true," +
+        "        get: desc.get," +
+        "        set: function() { desc.set.call(this, true); }" +
+        "      });" +
+        "    }" +
+        "  } catch (e) {}" +
+        "  function hush(doc) {" +
+        "    try {" +
+        "      var list = doc.querySelectorAll('video,audio');" +
+        "      for (var i = 0; i < list.length; i++) { try { list[i].muted = true; list[i].volume = 0; } catch (e) {} }" +
+        "    } catch (e) {}" +
+        "    try {" +
+        "      var frames = doc.querySelectorAll('iframe,frame');" +
+        "      for (var j = 0; j < frames.length; j++) {" +
+        "        try { if (frames[j].contentDocument) hush(frames[j].contentDocument); } catch (e) {}" +
+        "      }" +
+        "    } catch (e) {}" +
+        "  }" +
+        "  function tick() { try { hush(document); } catch (e) {} }" +
+        "  tick();" +
+        "  setInterval(tick, 300);" +
+        "})();"
+
     private const val BANG = "(function() {" +
         "  var root = document.documentElement;" +
         "  if (root.getAttribute('data-miro-session') === 'bang') return;" +
@@ -554,11 +592,13 @@ internal object MiroSession {
                 webView.webViewClient = object : WebViewClient() {
                     override fun onPageStarted(v: WebView, url: String, favicon: Bitmap?) {
                         v.evaluateJavascript(BROWSER_PATCH, null)
+                        v.evaluateJavascript(SILENT_PATCH, null)
                         super.onPageStarted(v, url, favicon)
                     }
 
                     override fun onPageFinished(v: WebView, url: String) {
                         v.evaluateJavascript(BROWSER_PATCH, null)
+                        v.evaluateJavascript(SILENT_PATCH, null)
                         v.evaluateJavascript(scriptFor(site), null)
                         super.onPageFinished(v, url)
                     }

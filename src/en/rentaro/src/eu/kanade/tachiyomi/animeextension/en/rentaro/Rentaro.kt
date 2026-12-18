@@ -852,6 +852,16 @@ class Rentaro :
             }.apply()
         }
 
+        // Miro's December 2026 catalogue: every provider, including the four in-app pages, is
+        // on by default. Reset once so existing installs get the full set; later manual
+        // choices are left alone.
+        if (!getBoolean(PREF_MIRO_CATALOGUE_20261218_KEY, false)) {
+            edit().apply {
+                putStringSet(PREF_MIRO_PROVIDERS_KEY, RentaroExtractor.MIRO_PROVIDER_DEFAULT)
+                putBoolean(PREF_MIRO_CATALOGUE_20261218_KEY, true)
+            }.apply()
+        }
+
         return this
     }
 
@@ -977,10 +987,9 @@ class Rentaro :
             entries = RentaroExtractor.miroProviderEntries(),
             entryValues = RentaroExtractor.miroProviderValues(),
             default = RentaroExtractor.MIRO_PROVIDER_DEFAULT,
-            summary = "Which providers Miro queries. Bang, Prime, Lari and Cinemaos are opened " +
-                "inside the app itself. Verified Original-audio providers are enabled by " +
-                "default; regional/dubbed providers can be enabled here. Only applies when " +
-                "Miro is enabled above.",
+            summary = "Which providers Miro queries. All of them, including the in-app " +
+                "pages Bang, Prime, Lari and Cinemaos, are enabled by default; untick any " +
+                "you do not want. Only applies when Miro is enabled above.",
         )
     }
 
@@ -1123,6 +1132,8 @@ class Rentaro :
         private const val PREF_SCREENSCAPE_SERVERS_KEY = "pref_screenscape_servers"
 
         private const val PREF_MIRO_PROVIDERS_KEY = "pref_miro_providers"
+
+        private const val PREF_MIRO_CATALOGUE_20261218_KEY = "pref_miro_catalogue_20261218"
 
         /**
          * One-shot marker for resetting the Art provider selection to the

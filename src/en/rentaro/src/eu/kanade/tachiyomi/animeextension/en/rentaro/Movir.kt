@@ -41,8 +41,8 @@ import java.util.concurrent.TimeUnit
  * - **Movilax** (`movilax.lol/api/resolve`): Tier-1 `cld` (`flaxmovies.xyz`) direct HLS mirrors
  *   with built-in captions.
  *
- * All 19 providers are individually selectable in **Miro Providers**; verified Original-audio
- * providers are enabled by default while regional/dubbed and secondary providers are opt-in.
+ * All providers are individually selectable in **Miro Providers** and all of them are on by
+ * default, including the four in-app pages (`bang`, `prime`, `lari`, `cinemaos`).
  */
 internal class Movir(
     private val client: OkHttpClient,
@@ -675,6 +675,7 @@ internal class Movir(
                 Track(subUrl, subLabel)
             }
             val serverLabel = obj["label"]?.jsonPrimitive?.contentOrNull?.trim()
+            if (serverLabel != null && isNonEnglishServer(serverLabel)) return@mapNotNull null
             PageSource(
                 url = plainUrl,
                 type = type,
@@ -700,7 +701,7 @@ internal class Movir(
                 .take(subLimit)
 
             val namePrefix = listOfNotNull(
-                "$SERVER_NAME/$label",
+                label,
                 source.label?.takeIf { it.isNotBlank() },
             ).joinToString(" · ")
             val quality = source.quality.takeIf { it.isNotBlank() }
@@ -899,6 +900,24 @@ internal class Movir(
         private const val LARI_ORIGIN = "https://cinesrc.st"
         private const val CINEMAOS_ORIGIN = "https://cinemaos.tech"
         private val PLAIN_PLAYLIST_REGEX = Regex("""\.txt(\?|#|$)""", RegexOption.IGNORE_CASE)
+
+        /** Labels whose audio is not English, e.g. `Hindi`, `VN-Beta`, `Ukrainian`. */
+        private val NON_ENGLISH_SERVER_REGEX = Regex(
+            """\b(?:hindi|urdu|tamil|telugu|malayalam|kannada|bengali|punjabi|marathi|vietnamese|vn|ukrainian|""" +
+                """russian|french|vostfr|vfq|fr|german|spanish|portuguese|italian|arabic|turkish|indonesian|thai|""" +
+                """japanese|korean|chinese|mandarin|cantonese|dutch|polish|swedish|norwegian|danish|finnish|""" +
+                """greek|hebrew|czech|hungarian|romanian)\b""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        /** Labels that still include English audio, e.g. `English`, `Paris (FR&ENG)`, `🇮🇳 🇺🇸`. */
+        private val ENGLISH_SERVER_REGEX = Regex(
+            """\b(?:english|eng|original|multi|dual)\b|🇺🇸|🇬🇧""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        /** True when a server label names non-English audio and no English track. */
+        private fun isNonEnglishServer(label: String): Boolean = NON_ENGLISH_SERVER_REGEX.containsMatchIn(label) && !ENGLISH_SERVER_REGEX.containsMatchIn(label)
         private const val STREMIO_SUBS_ORIGIN = "https://opensubtitles-v3.strem.io"
 
         private const val DEFAULT_SEED_TTL_MS = 30_000L
@@ -976,18 +995,18 @@ internal class Movir(
             MovirProvider("phoenix", "Phoenix", ProviderKind.VIDY),
             MovirProvider("moviebox", "MovieBox", ProviderKind.MOVIEBOX, note = "4K MKV / MP4 / HLS"),
             MovirProvider("movilax", "Movilax", ProviderKind.MOVILAX, note = "Direct HLS"),
-            MovirProvider("bang", "Bang", ProviderKind.BANG, defaultEnabled = false, note = "In-app page"),
-            MovirProvider("prime", "Prime", ProviderKind.PRIME, defaultEnabled = false, note = "In-app page"),
-            MovirProvider("lari", "Lari", ProviderKind.LARI, defaultEnabled = false, note = "In-app page"),
-            MovirProvider("cinemaos", "Cinemaos", ProviderKind.CINEMAOS, defaultEnabled = false, note = "MP4 / HLS"),
-            MovirProvider("portland", "Portland", ProviderKind.VIDY, defaultEnabled = false),
-            MovirProvider("austin", "Austin", ProviderKind.VIDY, qualityFilter = "English", defaultEnabled = false),
-            MovirProvider("dallas", "Dallas", ProviderKind.VIDY, defaultEnabled = false),
-            MovirProvider("munich", "Munich", ProviderKind.VIDY, audioLanguage = "German", queryLanguage = "german", defaultEnabled = false, note = "German audio"),
-            MovirProvider("berlin", "Berlin", ProviderKind.VIDY, audioLanguage = "German", defaultEnabled = false, note = "German audio"),
-            MovirProvider("paris", "Paris", ProviderKind.VIDY, audioLanguage = "French", defaultEnabled = false, note = "French audio"),
-            MovirProvider("delhi", "Delhi", ProviderKind.VIDY, audioLanguage = "Hindi", qualityFilter = "Hindi", defaultEnabled = false, note = "Hindi audio"),
-            MovirProvider("cancun", "Cancun", ProviderKind.VIDY, audioLanguage = "Spanish", defaultEnabled = false, note = "Spanish audio"),
+            MovirProvider("bang", "Bang", ProviderKind.BANG, note = "In-app page"),
+            MovirProvider("prime", "Prime", ProviderKind.PRIME, note = "In-app page"),
+            MovirProvider("lari", "Lari", ProviderKind.LARI, note = "In-app page"),
+            MovirProvider("cinemaos", "Cinemaos", ProviderKind.CINEMAOS, note = "MP4 / HLS"),
+            MovirProvider("portland", "Portland", ProviderKind.VIDY),
+            MovirProvider("austin", "Austin", ProviderKind.VIDY, qualityFilter = "English"),
+            MovirProvider("dallas", "Dallas", ProviderKind.VIDY),
+            MovirProvider("munich", "Munich", ProviderKind.VIDY, audioLanguage = "German", queryLanguage = "german", note = "German audio"),
+            MovirProvider("berlin", "Berlin", ProviderKind.VIDY, audioLanguage = "German", note = "German audio"),
+            MovirProvider("paris", "Paris", ProviderKind.VIDY, audioLanguage = "French", note = "French audio"),
+            MovirProvider("delhi", "Delhi", ProviderKind.VIDY, audioLanguage = "Hindi", qualityFilter = "Hindi", note = "Hindi audio"),
+            MovirProvider("cancun", "Cancun", ProviderKind.VIDY, audioLanguage = "Spanish", note = "Spanish audio"),
         )
 
         val DEFAULT_PROVIDERS: Set<String> = PROVIDERS
