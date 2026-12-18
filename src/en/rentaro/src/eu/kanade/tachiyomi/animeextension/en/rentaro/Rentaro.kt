@@ -852,13 +852,12 @@ class Rentaro :
             }.apply()
         }
 
-        // Miro's December 2026 catalogue: every provider, including the four in-app pages, is
-        // on by default. Reset once so existing installs get the full set; later manual
-        // choices are left alone.
-        if (!getBoolean(PREF_MIRO_CATALOGUE_20261218_KEY, false)) {
+        // Miro's December 2026 catalogue: English providers only are on by default. Reset once
+        // so existing installs get that default; later manual choices are left alone.
+        if (!getBoolean(PREF_MIRO_ENGLISH_DEFAULT_KEY, false)) {
             edit().apply {
                 putStringSet(PREF_MIRO_PROVIDERS_KEY, RentaroExtractor.MIRO_PROVIDER_DEFAULT)
-                putBoolean(PREF_MIRO_CATALOGUE_20261218_KEY, true)
+                putBoolean(PREF_MIRO_ENGLISH_DEFAULT_KEY, true)
             }.apply()
         }
 
@@ -987,9 +986,10 @@ class Rentaro :
             entries = RentaroExtractor.miroProviderEntries(),
             entryValues = RentaroExtractor.miroProviderValues(),
             default = RentaroExtractor.MIRO_PROVIDER_DEFAULT,
-            summary = "Which providers Miro queries. All of them, including the in-app " +
-                "pages Bang, Prime, Lari and Cinemaos, are enabled by default; untick any " +
-                "you do not want. Only applies when Miro is enabled above.",
+            summary = "Which providers Miro queries. English providers, including the " +
+                "in-app pages Bang, Prime, Lari and Cinemaos, are enabled by default; the " +
+                "German, French, Hindi and Spanish ones can be turned on here. Only applies " +
+                "when Miro is enabled above.",
         )
     }
 
@@ -1133,7 +1133,7 @@ class Rentaro :
 
         private const val PREF_MIRO_PROVIDERS_KEY = "pref_miro_providers"
 
-        private const val PREF_MIRO_CATALOGUE_20261218_KEY = "pref_miro_catalogue_20261218"
+        private const val PREF_MIRO_ENGLISH_DEFAULT_KEY = "pref_miro_english_default_20261218"
 
         /**
          * One-shot marker for resetting the Art provider selection to the

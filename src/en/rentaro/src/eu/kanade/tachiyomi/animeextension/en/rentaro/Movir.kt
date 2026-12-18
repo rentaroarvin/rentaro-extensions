@@ -41,8 +41,8 @@ import java.util.concurrent.TimeUnit
  * - **Movilax** (`movilax.lol/api/resolve`): Tier-1 `cld` (`flaxmovies.xyz`) direct HLS mirrors
  *   with built-in captions.
  *
- * All providers are individually selectable in **Miro Providers** and all of them are on by
- * default, including the four in-app pages (`bang`, `prime`, `lari`, `cinemaos`).
+ * All providers are individually selectable in **Miro Providers**; the English ones are on
+ * by default, while the German, French, Hindi and Spanish servers are opt-in.
  */
 internal class Movir(
     private val client: OkHttpClient,
@@ -703,7 +703,7 @@ internal class Movir(
             val namePrefix = listOfNotNull(
                 label,
                 source.label?.takeIf { it.isNotBlank() },
-            ).joinToString(" · ")
+            ).joinToString("/")
             val quality = source.quality.takeIf { it.isNotBlank() }
                 ?.let { normaliseQuality(it) }
                 ?.takeIf { it != "Auto" }
@@ -1002,11 +1002,11 @@ internal class Movir(
             MovirProvider("portland", "Portland", ProviderKind.VIDY),
             MovirProvider("austin", "Austin", ProviderKind.VIDY, qualityFilter = "English"),
             MovirProvider("dallas", "Dallas", ProviderKind.VIDY),
-            MovirProvider("munich", "Munich", ProviderKind.VIDY, audioLanguage = "German", queryLanguage = "german", note = "German audio"),
-            MovirProvider("berlin", "Berlin", ProviderKind.VIDY, audioLanguage = "German", note = "German audio"),
-            MovirProvider("paris", "Paris", ProviderKind.VIDY, audioLanguage = "French", note = "French audio"),
-            MovirProvider("delhi", "Delhi", ProviderKind.VIDY, audioLanguage = "Hindi", qualityFilter = "Hindi", note = "Hindi audio"),
-            MovirProvider("cancun", "Cancun", ProviderKind.VIDY, audioLanguage = "Spanish", note = "Spanish audio"),
+            MovirProvider("munich", "Munich", ProviderKind.VIDY, audioLanguage = "German", queryLanguage = "german", defaultEnabled = false, note = "German audio"),
+            MovirProvider("berlin", "Berlin", ProviderKind.VIDY, audioLanguage = "German", defaultEnabled = false, note = "German audio"),
+            MovirProvider("paris", "Paris", ProviderKind.VIDY, audioLanguage = "French", defaultEnabled = false, note = "French audio"),
+            MovirProvider("delhi", "Delhi", ProviderKind.VIDY, audioLanguage = "Hindi", qualityFilter = "Hindi", defaultEnabled = false, note = "Hindi audio"),
+            MovirProvider("cancun", "Cancun", ProviderKind.VIDY, audioLanguage = "Spanish", defaultEnabled = false, note = "Spanish audio"),
         )
 
         val DEFAULT_PROVIDERS: Set<String> = PROVIDERS

@@ -43,7 +43,7 @@ internal object MiroSession {
     /** Origin and desktop referer a site's media hosts expect, plus how long it may take. */
     enum class Site(val origin: String, val referer: String, val timeoutMs: Long) {
         BANG("https://bingeapi.st", "https://bingeapi.st/", 90_000L),
-        PRIME("https://embdmstrplayer.com", "https://embdmstrplayer.com/", 170_000L),
+        PRIME("https://embdmstrplayer.com", "https://embdmstrplayer.com/", 210_000L),
         LARI("https://cinesrc.st", "https://cinesrc.st/", 180_000L),
         CINEMAOS("https://cinemaos.tech", "https://cinemaos.tech/", 180_000L),
     }
@@ -263,7 +263,7 @@ internal object MiroSession {
         "                  if (list.length) hit = list[0];" +
         "                } catch (e) {}" +
         "              }" +
-        "              if (hit || Date.now() - started > 12000) finish(hit);" +
+        "              if (hit || Date.now() - started > 9000) finish(hit);" +
         "            }, 400);" +
         "          }, 500);" +
         "        })" +
@@ -279,10 +279,8 @@ internal object MiroSession {
         "      var text = await r.text();" +
         "      var lines = text.split('\\n');" +
         "      var out = [];" +
-        "      /* Only the first source that yields media is kept; later ones are slower and" +
-        "       * the resolver does not need the whole catalogue." +
-        "       */" +
-        "      for (var i = 0; i < lines.length && i < 6 && !out.length; i++) {" +
+        "      /* Every source is tried; one that produces no media in its window is skipped. */" +
+        "      for (var i = 0; i < lines.length; i++) {" +
         "        var line = lines[i].trim();" +
         "        if (!line) continue;" +
         "        var src = null;" +
