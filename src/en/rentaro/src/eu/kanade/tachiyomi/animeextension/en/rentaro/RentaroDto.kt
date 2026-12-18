@@ -861,3 +861,89 @@ internal data class AniembedTrackDto(
     val label: String? = null,
     val kind: String? = null,
 )
+
+// ============================== Movir DTOs ==============================
+
+/** `GET api.wecollege.net/seed`: short-lived decryption seed for Vidy (`www.vidy.st`). */
+@Serializable
+internal data class VidySeedDto(
+    val seed: String? = null,
+    val ttlMs: Long? = null,
+)
+
+@Serializable
+internal data class VidyResponseDto(
+    val sources: List<VidySourceDto> = emptyList(),
+    val subtitles: List<VidySubtitleDto> = emptyList(),
+)
+
+@Serializable
+internal data class VidySourceDto(
+    val quality: String? = null,
+    val url: String? = null,
+)
+
+@Serializable
+internal data class VidySubtitleDto(
+    val lang: String? = null,
+    val language: String? = null,
+    val url: String? = null,
+)
+
+/** `GET themoviebox.uk/api/resolve`: Movir download / `cld` stream list. */
+@Serializable
+internal data class MovieBoxResolveDto(
+    val sources: List<MovieBoxSourceDto> = emptyList(),
+)
+
+@Serializable
+internal data class MovieBoxSourceDto(
+    val provider: String? = null,
+    val server: String? = null,
+    val url: String? = null,
+    @SerialName("original_url")
+    val originalUrl: String? = null,
+    val quality: String? = null,
+    val type: String? = null,
+    val language: String? = null,
+)
+
+/** `GET movilax.lol/api/resolve`: Tier-1 `cld` (`flaxmovies.xyz`) direct stream list. */
+@Serializable
+internal data class MovilaxResolveDto(
+    val sources: List<MovilaxSourceDto> = emptyList(),
+    val subtitles: List<MovilaxSubtitleDto> = emptyList(),
+)
+
+@Serializable
+internal data class MovilaxSourceDto(
+    val provider: String? = null,
+    val server: String? = null,
+    val name: String? = null,
+    val quality: String? = null,
+    val protocol: String? = null,
+    val type: String? = null,
+    val format: String? = null,
+    val directPlay: Boolean? = null,
+    val url: String? = null,
+)
+
+@Serializable
+internal data class MovilaxSubtitleDto(
+    val label: String? = null,
+    val language: String? = null,
+    val url: String? = null,
+    val file: String? = null,
+)
+
+/** `GET opensubtitles-v3.strem.io/subtitles/...`: fallback OpenSubtitles caption list. */
+@Serializable
+internal data class StremioSubtitlesResponseDto(
+    val subtitles: List<StremioSubtitleDto> = emptyList(),
+)
+
+@Serializable
+internal data class StremioSubtitleDto(
+    val url: String? = null,
+    val lang: String? = null,
+)

@@ -671,6 +671,7 @@ class Rentaro :
             enabledCineJoyServers = preferences.enabledCineJoyServers,
             enabledScreenscapeLanguages = preferences.enabledScreenscapeLanguages,
             enabledScreenscapeServers = preferences.enabledScreenscapeServers,
+            enabledMiroProviders = preferences.enabledMiroProviders,
         )
     }
 
@@ -714,6 +715,10 @@ class Rentaro :
     private val SharedPreferences.enabledScreenscapeLanguages: Set<String> by preferences.delegate(
         PREF_SCREENSCAPE_LANGUAGES_KEY,
         RentaroExtractor.SCREENSCAPE_LANGUAGE_DEFAULT,
+    )
+    private val SharedPreferences.enabledMiroProviders: Set<String> by preferences.delegate(
+        PREF_MIRO_PROVIDERS_KEY,
+        RentaroExtractor.MIRO_PROVIDER_DEFAULT,
     )
 
     private fun SharedPreferences.clearOldPrefs(): SharedPreferences {
@@ -963,6 +968,20 @@ class Rentaro :
             summary = "Audio languages Sun lists. Hindi is off by default. Only applies when " +
                 "Sun is enabled above.",
         )
+
+        // Miro fans out to Movir's Vidy city servers, MovieBox, and Movilax, each a
+        // separate request, so every provider is individually selectable.
+        screen.addSetPreference(
+            key = PREF_MIRO_PROVIDERS_KEY,
+            title = "Miro Providers",
+            entries = RentaroExtractor.miroProviderEntries(),
+            entryValues = RentaroExtractor.miroProviderValues(),
+            default = RentaroExtractor.MIRO_PROVIDER_DEFAULT,
+            summary = "Which providers Miro queries. Bang, Prime, Lari and Cinemaos are opened " +
+                "inside the app itself. Verified Original-audio providers are enabled by " +
+                "default; regional/dubbed providers can be enabled here. Only applies when " +
+                "Miro is enabled above.",
+        )
     }
 
     // ============================= Utilities ==============================
@@ -1103,6 +1122,8 @@ class Rentaro :
 
         private const val PREF_SCREENSCAPE_SERVERS_KEY = "pref_screenscape_servers"
 
+        private const val PREF_MIRO_PROVIDERS_KEY = "pref_miro_providers"
+
         /**
          * One-shot marker for resetting the Art provider selection to the
          * playback-verified default. Set once so a later hand-picked selection
@@ -1184,6 +1205,8 @@ class Rentaro :
             "pref_optin_dave_pow_v3_solved_20261129" to setOf("Dave"),
             // Vumeto shipped as "Gaia" in 16.16, on the same one-shot basis.
             "pref_optin_gaia_20261206" to setOf("Gaia"),
+            // Movir shipped as "Miro" in 16.19, on the same one-shot basis.
+            "pref_optin_miro_20261218" to setOf("Miro"),
         )
 
         /** Remove known failures once; a later deliberate manual opt-in is preserved. */

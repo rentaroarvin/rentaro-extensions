@@ -75,6 +75,7 @@ class RentaroExtractor(
     private val aki by lazy { HollyMovieHd(client, headers, challengeClient) }
     private val vidFast by lazy { VidFastClient(client, headers) }
     private val gaia by lazy { Vumeto(client, headers, challengeClient) }
+    private val miro by lazy { Movir(client, headers) }
 
     /** True when the host's Cloudflare interceptor flagged an interactive browser challenge. */
     private fun Throwable.isCloudflareChallengeError(): Boolean {
@@ -132,6 +133,7 @@ class RentaroExtractor(
         enabledCineJoyServers: Set<String> = CINEJOY_SERVER_DEFAULT,
         enabledScreenscapeLanguages: Set<String> = SCREENSCAPE_LANGUAGE_DEFAULT,
         enabledScreenscapeServers: Set<String> = SCREENSCAPE_SERVER_DEFAULT,
+        enabledMiroProviders: Set<String> = MIRO_PROVIDER_DEFAULT,
     ): List<Video> = videosFlowFromUrl(
         path,
         title,
@@ -144,6 +146,7 @@ class RentaroExtractor(
         enabledCineJoyServers,
         enabledScreenscapeLanguages,
         enabledScreenscapeServers,
+        enabledMiroProviders,
     ).last()
 
     /**
@@ -175,6 +178,7 @@ class RentaroExtractor(
         enabledCineJoyServers: Set<String> = CINEJOY_SERVER_DEFAULT,
         enabledScreenscapeLanguages: Set<String> = SCREENSCAPE_LANGUAGE_DEFAULT,
         enabledScreenscapeServers: Set<String> = SCREENSCAPE_SERVER_DEFAULT,
+        enabledMiroProviders: Set<String> = MIRO_PROVIDER_DEFAULT,
     ): Flow<List<Video>> = channelFlow {
         val pathParts = path.split("/")
         val isMovie = pathParts.first() == "movie"
@@ -196,13 +200,14 @@ class RentaroExtractor(
         val akiEnabled = AKI_NAME in enabledServers
         val ishiEnabled = ISHI_NAME in enabledServers
         val gaiaEnabled = GAIA_NAME in enabledServers
+        val miroEnabled = MIRO_NAME in enabledServers
 
         // Emitted even when nothing is enabled: the contract asks for at least
         // one emission so the host can tell "none found" from "still working".
         if (!vidLinkEnabled && !nexusEnabled && !cineJoyEnabled &&
             !cineFlixEnabled && !vidFastEnabled && !screenscapeEnabled && !kissEnabled &&
             !kotoEnabled && !haruEnabled && !fluxEnabled && !soraEnabled && !akiEnabled &&
-            !ishiEnabled && !gaiaEnabled
+            !ishiEnabled && !gaiaEnabled && !miroEnabled
         ) {
             send(emptyList())
             return@channelFlow
@@ -433,6 +438,28 @@ class RentaroExtractor(
                         gaia.videos(tmdbId, seasonId, episodeId, isMovie, subLimit)
                     } catch (e: IOException) {
                         if (e.isCloudflareChallengeError()) throw e
+                        emptyList()
+                    }
+                }
+            },
+            // Movir (movir.lol) resolves its Vidy, MovieBox, and Movilax providers natively.
+            {
+                if (!miroEnabled) {
+                    emptyList()
+                } else {
+                    try {
+                        miro.videos(
+                            tmdbId = tmdbId,
+                            title = title,
+                            year = year,
+                            imdbId = imdbId,
+                            seasonId = seasonId,
+                            episodeId = episodeId,
+                            isMovie = isMovie,
+                            enabledProviders = enabledMiroProviders,
+                            subLimit = subLimit,
+                        )
+                    } catch (_: IOException) {
                         emptyList()
                     }
                 }
@@ -4285,6 +4312,16 @@ class RentaroExtractor(
         // Vumeto (vumeto.live / player.vumeto.live) answers by TMDB id with a session token.
         private const val GAIA_NAME = Vumeto.SERVER_NAME
 
+        // Movir (movir.lol) aggregates Vidy (api.wecollege.net), MovieBox (themoviebox.uk),
+        // and Movilax (movilax.lol).
+        private const val MIRO_NAME = Movir.SERVER_NAME
+
+        val MIRO_PROVIDER_DEFAULT: Set<String> = Movir.DEFAULT_PROVIDERS
+
+        fun miroProviderEntries(): List<String> = Movir.providerEntries()
+
+        fun miroProviderValues(): List<String> = Movir.providerValues()
+
         private const val TMDB_API_BASE = "https://api.themoviedb.org/3"
 
         private class ScreenscapeServer(val key: String, val label: String, val note: String = "")
@@ -4709,6 +4746,7 @@ class RentaroExtractor(
             AKI_NAME,
             ISHI_NAME,
             GAIA_NAME,
+            MIRO_NAME,
         )
 
         /**
@@ -4750,6 +4788,7 @@ class RentaroExtractor(
             AKI_NAME -> "Original"
             ISHI_NAME -> "Original"
             GAIA_NAME -> "Multi-Lang"
+            MIRO_NAME -> "Multi-Lang"
             else -> "Unknown"
         }
     }

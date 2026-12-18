@@ -125,7 +125,8 @@ internal object StreamProbe {
     /**
      * Some CDNs use image extensions for real TS/fMP4. Reject only a tiny complete image or
      * an obvious HTML error page, never a URL suffix or a MIME type. Astra's failure response
-     * is a 70-byte PNG; its working image-wrapped TS segments are much larger.
+     * is a 70-byte PNG and Movilax's relay placeholder is a 72-byte WebP; working image-wrapped
+     * TS segments are much larger.
      */
     internal fun isNonMedia(bytes: ByteArray): Boolean {
         val beginning = String(bytes, 0, minOf(bytes.size, 128), Charsets.UTF_8)
@@ -133,7 +134,18 @@ internal object StreamProbe {
         if (beginning.startsWith("<!doctype html", true) || beginning.startsWith("<html", true)) return true
         if (bytes.size >= TS_PACKET * 3) return false
         return (bytes.size >= 8 && bytes.copyOfRange(0, 8).contentEquals(PNG_SIGNATURE)) ||
-            (bytes.size >= 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte())
+            (bytes.size >= 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()) ||
+            (
+                bytes.size >= 12 &&
+                    bytes[0] == 'R'.code.toByte() &&
+                    bytes[1] == 'I'.code.toByte() &&
+                    bytes[2] == 'F'.code.toByte() &&
+                    bytes[3] == 'F'.code.toByte() &&
+                    bytes[8] == 'W'.code.toByte() &&
+                    bytes[9] == 'E'.code.toByte() &&
+                    bytes[10] == 'B'.code.toByte() &&
+                    bytes[11] == 'P'.code.toByte()
+                )
     }
 
     private val PNG_SIGNATURE = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
