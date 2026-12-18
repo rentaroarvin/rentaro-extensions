@@ -2409,8 +2409,11 @@ class RentaroExtractor(
             .set("Referer", "$playerOrigin/")
             .set("Origin", playerOrigin)
             .build()
+        // `/generate.php` now takes the `gen_token` the stream reply signs for the requester's
+        // address range; the page's own single-use `apiToken` is refused with 403.
+        val generateToken = stream.genToken?.takeIf { it.isNotBlank() } ?: apiToken
         for (url in urls.distinctBy { it.toHttpUrlOrNull()?.host }) {
-            val rows = haruStream(url, streamHeaders, apiToken, subtitles)
+            val rows = haruStream(url, streamHeaders, generateToken, subtitles)
             if (rows.isNotEmpty()) return rows
         }
         // None opened. The token names the requester's address range, so one minted before the phone
@@ -4286,9 +4289,12 @@ class RentaroExtractor(
         private val HARU_TOKEN_REGEX = Regex("""[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+""")
         private const val HARU_TOKEN_TTL_MS = 20 * 60 * 1000L
 
-        /** Static tokenless master playlists (`/pl/<P>`) whose native-HLS equivalent is `/pli/<P>`. */
-        private val HARU_STATIC_PL_REGEX = Regex("""/pl/[A-Za-z0-9_-]{40,160}(?:/master\.m3u8)?/?(?:$|\?|#)""")
-        private val HARU_STATIC_PL_PREFIX_REGEX = Regex("""/pl/([A-Za-z0-9_-]{40,160})""")
+        /**
+         * Static tokenless master playlists (`/pl/<P>` and the photo-prepend `/plp/<P>`), whose
+         * native-HLS equivalent is `/pli/<P>`; that route stamps its token into every URL.
+         */
+        private val HARU_STATIC_PL_REGEX = Regex("""/(?:pl|plp)/[A-Za-z0-9_-]{40,160}(?:/master\.m3u8)?/?(?:$|\?|#)""")
+        private val HARU_STATIC_PL_PREFIX_REGEX = Regex("""/(?:pl|plp)/([A-Za-z0-9_-]{40,160})""")
 
         /** Tries at `/generate.php`, three seconds apart: the throttle it answers with lasts about ten. */
         private const val HARU_TOKEN_ATTEMPTS = 4

@@ -623,6 +623,10 @@ data class HaruStreamDto(
     @SerialName("default_subs")
     val defaultSubs: List<HaruSubtitleDto>? = null,
     val vs: HaruWindowDto? = null,
+    // Signed on the stream host for the requester's address range; the token `/generate.php`
+    // accepts in place of the page's single-use `apiToken`.
+    @SerialName("gen_token")
+    val genToken: String? = null,
 )
 
 @Serializable
