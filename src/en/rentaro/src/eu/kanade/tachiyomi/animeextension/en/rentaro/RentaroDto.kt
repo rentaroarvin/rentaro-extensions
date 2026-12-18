@@ -173,6 +173,8 @@ data class VidLinkQualityDto(
     // "hevc"/"h265" files fail on players without hardware support, so the
     // codec is surfaced in the video label rather than silently offered.
     val codecName: String? = null,
+    // Per-file request headers the API asks for; empty means send none.
+    val headers: Map<String, String> = emptyMap(),
 )
 
 @Serializable

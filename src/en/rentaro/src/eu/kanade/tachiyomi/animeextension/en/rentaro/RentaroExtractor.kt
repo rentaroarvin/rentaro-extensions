@@ -712,21 +712,27 @@ class RentaroExtractor(
         }
 
         // Progressive files: each quality is directly playable, so there is no
-        // playlist to expand. These carry no signed cookie, so the CDN needs the
-        // player origin as Referer instead.
-        val progressiveHeaders = headers.newBuilder()
-            .set("Referer", "$VIDLINK_CDN_ORIGIN/")
-            .set("Origin", VIDLINK_CDN_ORIGIN)
-            .build()
-
+        // playlist to expand. The signed CDN URLs reject a Referer/Origin with 429
+        // and a browser user agent with 428, so only the per-file headers the API
+        // supplies are sent; the older filmboom host still wants the player origin.
         return stream.qualities.orEmpty()
             .mapNotNull { (label, entry) ->
                 val videoUrl = entry.url?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
                 val quality = if (label.all(Char::isDigit)) "${label}p" else label
+                val entryHeaders = when {
+                    entry.headers.isNotEmpty() -> Headers.Builder()
+                        .apply { entry.headers.forEach { (name, value) -> set(name, value) } }
+                        .build()
+                    videoUrl.contains(VIDLINK_CDN_HOST, ignoreCase = true) -> headers.newBuilder()
+                        .set("Referer", "$VIDLINK_CDN_ORIGIN/")
+                        .set("Origin", VIDLINK_CDN_ORIGIN)
+                        .build()
+                    else -> Headers.Builder().build()
+                }
                 Video(
                     videoUrl = videoUrl,
                     videoTitle = vidLinkLabel(quality, videoUrl, subtitles.size, entry.codecName),
-                    headers = progressiveHeaders,
+                    headers = entryHeaders,
                     subtitleTracks = subtitles,
                 )
             }
@@ -4465,6 +4471,7 @@ class RentaroExtractor(
          * `qualities` fallback, since the DASH path authorises by cookie.
          */
         private const val VIDLINK_CDN_ORIGIN = "https://filmboom.top"
+        private const val VIDLINK_CDN_HOST = "filmboom.top"
 
         // Nexus is an independent backend (web.nxsha.app). Encrypted API, no
         // external decryption service needed.
