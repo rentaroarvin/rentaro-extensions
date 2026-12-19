@@ -153,8 +153,8 @@ class RentaroExtractor(
     ).last()
 
     /**
-     * Resolves every enabled backend, emitting the list again as family results
-     * are collected.
+     * Resolves every enabled backend, emitting the list again as results arrive.
+     * Miro reports each provider separately rather than waiting for the whole family.
      *
      * Backend families are started concurrently and differ enormously in
      * cost. Some make one request while others fan out across selectable upstream
@@ -217,13 +217,16 @@ class RentaroExtractor(
         }
 
         val found = mutableListOf<Video>()
+        val seenMiroUrls = mutableSetOf<String>()
         val lock = Mutex()
         var published = false
 
-        suspend fun publish(batch: List<Video>) {
+        suspend fun publish(batch: List<Video>, fromMiro: Boolean = false) {
             if (batch.isEmpty()) return
             lock.withLock {
-                found += batch
+                val newVideos = if (fromMiro) batch.filter { seenMiroUrls.add(it.videoUrl) } else batch
+                if (newVideos.isEmpty()) return@withLock
+                found += newVideos
                 published = true
                 send(orderVideos(found, qualityPref))
             }
@@ -449,29 +452,31 @@ class RentaroExtractor(
                     }
                 }
             },
-            // Movir (movir.lol) resolves its Vidy, MovieBox, and Movilax providers natively.
-            {
-                if (!miroEnabled) {
-                    emptyList()
-                } else {
-                    try {
-                        miro.videos(
-                            tmdbId = tmdbId,
-                            title = title,
-                            year = year,
-                            imdbId = imdbId,
-                            seasonId = seasonId,
-                            episodeId = episodeId,
-                            isMovie = isMovie,
-                            enabledProviders = enabledMiroProviders,
-                            subLimit = subLimit,
-                        )
-                    } catch (_: IOException) {
-                        emptyList()
-                    }
-                }
-            },
         )
+
+        val miroJob = if (miroEnabled) {
+            launch {
+                try {
+                    miro.resolveProviders(
+                        tmdbId = tmdbId,
+                        title = title,
+                        year = year,
+                        imdbId = imdbId,
+                        seasonId = seasonId,
+                        episodeId = episodeId,
+                        isMovie = isMovie,
+                        enabledProviders = enabledMiroProviders,
+                        subLimit = subLimit,
+                    ) { batch ->
+                        publish(withResolutions(batch), fromMiro = true)
+                    }
+                } catch (e: ProviderUnavailable) {
+                    if (enabledServers.size == 1) throw e
+                }
+            }
+        } else {
+            null
+        }
 
         // Publish inside each child rather than awaiting the resolver list in catalogue order.
         // Awaiting Orion first created head-of-line blocking: a finished Dave or Jay result sat
@@ -505,6 +510,7 @@ class RentaroExtractor(
                 }
             }
             .joinAll()
+        miroJob?.join()
 
         if (!published) send(emptyList())
     }
@@ -587,12 +593,18 @@ class RentaroExtractor(
         return videos
             .groupBy { videoServerName(it.videoTitle) }
             .toList()
-            .sortedBy { (server, _) ->
-                // Art and Jay fan out to "Art/<provider>" and "Jay/<server>", so
-                // rank on the base name and keep their entries adjacent. Unknown
-                // names sort last, stably.
-                serverRank[server.substringBefore('/')] ?: serverRank.size
-            }
+            .sortedWith(
+                compareBy<Pair<String, List<Video>>> { (server, _) ->
+                    // Rank providers by their base server so the family stays together.
+                    serverRank[server.substringBefore('/')] ?: serverRank.size
+                }.thenBy { (server, _) ->
+                    if (server.startsWith("$MIRO_NAME/")) {
+                        Movir.providerRank(server.substringAfter('/').substringBefore('/'))
+                    } else {
+                        0
+                    }
+                },
+            )
             .flatMap { (_, group) ->
                 group.sortedWith(
                     compareByDescending<Video> { video ->
@@ -5116,26 +5128,19 @@ class RentaroExtractor(
             NexusProvider("showbox-online", "Xuhd", 0),
         )
 
-        /**
-         * Working scrapers enabled out of the box, each verified on 18 December 2026 across
-         * Western movies, Western series, anime, and K-Drama.
-         *
-         * The remaining scrapers (`icemango`, `k4khdhub`, `k4khdhub-direct`, `moviesdrive`,
-         * `hdhub4u-direct`, `hdhub4u`, `ophim`, `awsind`) returned no playable sources or
-         * hit Google Drive quota/403/429 limits when tested; they remain selectable off by default.
-         */
+        /** Hub scrapers are enabled by default, but their mirrors can hit host quota limits. */
+        internal val NEXUS_HUB_PROVIDERS = setOf("k4khdhub", "k4khdhub-direct")
+
+        /** Enabled out of the box; see [nexusProviderEntries] for provider status notes. */
         val NEXUS_PROVIDER_DEFAULT: Set<String> = setOf(
             "castle", // CastVid - HLS across movies, TV, anime, and K-Drama
             "mahalala", // Mahalala - 1080p HEVC DASH across movies, TV, anime, and K-Drama
             "streamflix", // StremFx - MKV across all 5 categories
             "purstream", // PureWave - HLS across TV and anime
-        )
+        ) + NEXUS_HUB_PROVIDERS
 
         /** Scrapers serving dead PNG placeholders, 404s, or PNG/BMP-wrapped TS segments when tested. */
         private val NEXUS_BROKEN_SEGMENTS = setOf("nitro")
-
-        /** Scrapers whose hubcloud/R2 mirrors consistently failed with 403 quota/429 when tested. */
-        private val NEXUS_QUOTA_BLOCKED = setOf("k4khdhub", "k4khdhub-direct")
 
         /** Scrapers that returned no sources across all 5 test categories on 18 December 2026. */
         private val NEXUS_NO_VIDEO = setOf(
@@ -5175,8 +5180,8 @@ class RentaroExtractor(
         /** Entry labels for the provider preference, ordered as the list is. */
         fun nexusProviderEntries(): List<String> = NEXUS_PROVIDERS.map { provider ->
             val note = when {
+                provider.scraper in NEXUS_HUB_PROVIDERS -> " - quota / host blocked when tested"
                 provider.scraper in NEXUS_PROVIDER_DEFAULT -> ""
-                provider.scraper in NEXUS_QUOTA_BLOCKED -> " - quota / host blocked when tested"
                 provider.scraper in NEXUS_NO_VIDEO -> " - no video when tested"
                 provider.scraper in NEXUS_UPSTREAM_BLOCKED -> " - host refuses playback"
                 provider.scraper in NEXUS_BROKEN_SEGMENTS -> " - invalid or wrapped segments when tested"

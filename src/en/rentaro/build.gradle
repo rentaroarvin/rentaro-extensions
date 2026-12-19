@@ -1,11 +1,19 @@
 ext {
     extName = 'Rentaro'
     extClass = '.Rentaro'
-    extVersionCode = 26
+    extVersionCode = 27
     isNsfw = true
 }
 
 apply plugin: "kei.plugins.extension.legacy"
+
+android {
+    sourceSets {
+        test {
+            kotlin.srcDirs = ['test']
+        }
+    }
+}
 
 dependencies {
     implementation(project(':lib:playlistutils'))
@@ -13,4 +21,6 @@ dependencies {
     // must be referenced by this dex and defined only by the host, or an `is`
     // check would compare against a bundled duplicate and never match.
     compileOnly(project(':lib:hostapi'))
+    testImplementation libs.bundles.common
+    testImplementation libs.junit
 }

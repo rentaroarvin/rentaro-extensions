@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.animeextension.en.rentaro
 
 import aniyomi.lib.playlistutils.PlaylistUtils
+import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.Track
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.GET
@@ -10,6 +11,7 @@ import keiyoushi.utils.bodyString
 import keiyoushi.utils.parallelCatchingFlatMap
 import keiyoushi.utils.parallelCatchingMapNotNull
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
@@ -60,6 +62,7 @@ internal class Movir(
 
     private val seedCache = ConcurrentHashMap<String, CachedSeed>()
     private val seedLock = Mutex()
+    private val subtitleLookups = LinkedHashMap<Pair<String, Int>, SubtitleLookup>(8, 0.75f, true)
 
     private val vidyApiHeaders by lazy {
         headers.newBuilder()
@@ -92,7 +95,8 @@ internal class Movir(
             .build()
     }
 
-    suspend fun videos(
+    /** Calls [onProviderResolved] in each provider's task, without waiting for its siblings. */
+    suspend fun resolveProviders(
         tmdbId: String,
         title: String,
         year: String,
@@ -102,28 +106,25 @@ internal class Movir(
         isMovie: Boolean,
         enabledProviders: Set<String> = DEFAULT_PROVIDERS,
         subLimit: Int,
-    ): List<Video> = coroutineScope {
-        if (tmdbId.isBlank()) return@coroutineScope emptyList()
+        onProviderResolved: suspend (List<Video>) -> Unit,
+    ): Unit = coroutineScope {
+        if (tmdbId.isBlank()) return@coroutineScope
         val season = if (isMovie) null else seasonId.toIntOrNull()
         val episode = if (isMovie) null else episodeId.toIntOrNull()
-        if (!isMovie && (season == null || episode == null)) return@coroutineScope emptyList()
+        if (!isMovie && (season == null || episode == null)) return@coroutineScope
 
         val selected = PROVIDERS.filter { it.id in enabledProviders }
-        if (selected.isEmpty()) return@coroutineScope emptyList()
+        if (selected.isEmpty()) return@coroutineScope
 
-        // Fetch fallback OpenSubtitles captions lazily in parallel (same source `cld` uses)
-        // so providers without inline tracks still carry captions.
-        val fallbackSubsDeferred = async {
-            if (subLimit > 0 && imdbId.isNotBlank()) {
-                fetchStremioSubtitles(imdbId, season, episode, isMovie, subLimit)
-            } else {
-                emptyList()
-            }
+        // Prefetch once when resolving the whole family. A single hoster only looks up
+        // fallback captions if it finds streams that need them.
+        val fallbackSubsDeferred = async(start = if (selected.size == 1) CoroutineStart.LAZY else CoroutineStart.DEFAULT) {
+            fetchStremioSubtitles(imdbId, season, episode, isMovie, subLimit)
         }
 
         val verificationError = AtomicReference<ProviderVerificationRequired?>(null)
-        val videos = selected.parallelCatchingFlatMap { provider ->
-            try {
+        val resolved = selected.parallelCatchingMapNotNull { provider ->
+            val batch = try {
                 when (provider.kind) {
                     ProviderKind.VIDY -> resolveVidyCity(
                         provider = provider,
@@ -201,10 +202,14 @@ internal class Movir(
                 verificationError.compareAndSet(null, e)
                 throw e
             }
+            if (batch.isEmpty()) return@parallelCatchingMapNotNull null
+            onProviderResolved(batch)
+            Unit
         }
 
-        if (videos.isEmpty()) verificationError.get()?.let { throw it }
-        videos.distinctBy { it.videoUrl }
+        // An unused prefetch must not hold up completion or the single-hoster result.
+        fallbackSubsDeferred.cancel()
+        if (resolved.isEmpty()) verificationError.get()?.let { throw it }
     }
 
     // ============================== Vidy (`www.vidy.st`) ==============================
@@ -881,6 +886,23 @@ internal class Movir(
         } else {
             "$STREMIO_SUBS_ORIGIN/subtitles/series/$imdbId:$season:$episode.json"
         }
+
+        // Lib 16 resolves Miro hosters independently. Reuse the same lookup for the
+        // episode instead of having each hoster request identical fallback captions.
+        val lookup = synchronized(subtitleLookups) {
+            subtitleLookups.getOrPut(url to subLimit, ::SubtitleLookup).also {
+                if (subtitleLookups.size > SUBTITLE_CACHE_ENTRIES) subtitleLookups.remove(subtitleLookups.keys.first())
+            }
+        }
+        return lookup.lock.withLock {
+            if (System.currentTimeMillis() < lookup.expiresAtMs) return@withLock lookup.tracks
+            lookup.tracks = requestStremioSubtitles(url, subLimit)
+            lookup.expiresAtMs = System.currentTimeMillis() + SUBTITLE_CACHE_MS
+            lookup.tracks
+        }
+    }
+
+    private suspend fun requestStremioSubtitles(url: String, subLimit: Int): List<Track> {
         return try {
             val body = probeClient.newCall(GET(url, headers)).await().use { response ->
                 if (!response.isSuccessful) return emptyList()
@@ -958,6 +980,12 @@ internal class Movir(
 
     private class CachedSeed(val seed: String, val expiresAtMs: Long)
 
+    private class SubtitleLookup {
+        val lock = Mutex()
+        var expiresAtMs = 0L
+        var tracks: List<Track> = emptyList()
+    }
+
     private enum class ProviderKind {
         VIDY,
         MOVIEBOX,
@@ -1017,6 +1045,8 @@ internal class Movir(
         private const val SEED_MARGIN_MS = 5_000L
         private const val PROBE_TIMEOUT_SECONDS = 8L
         private const val RESOLVE_TIMEOUT_SECONDS = 18L
+        private const val SUBTITLE_CACHE_ENTRIES = 8
+        private const val SUBTITLE_CACHE_MS = 30_000L
         private const val CONTAINER_SNIFF_BYTES = 32L
         private val MP4_LEADING_BOXES = setOf("ftyp", "styp", "moov", "moof")
 
@@ -1114,6 +1144,12 @@ internal class Movir(
         }
 
         fun providerValues(): List<String> = PROVIDERS.map { it.id }
+
+        fun providerRank(label: String): Int = PROVIDERS.indexOfFirst { it.label == label }.takeIf { it >= 0 } ?: PROVIDERS.size
+
+        fun hosters(episodeUrl: String, enabledProviders: Set<String>): List<Hoster> = PROVIDERS
+            .filter { it.id in enabledProviders }
+            .map { Hoster(hosterUrl = episodeUrl, hosterName = "$SERVER_NAME/${it.label}", internalData = it.id) }
 
         // ============================== Vidy `mvm1` Cipher ==============================
 

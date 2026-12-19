@@ -657,33 +657,46 @@ class Rentaro :
     override fun hosterListParse(response: Response): List<Hoster> = throw UnsupportedOperationException("Not used")
 
     /**
-     * One hoster per enabled server, in catalogue order, which a lib 16 host takes as the
-     * order of preference.
+     * One hoster per enabled server, except Miro, which has one per enabled provider.
+     * Catalogue order is the lib 16 host's order of preference.
      *
      * Nothing is requested here. Each hoster is resolved on its own by [getVideoList], so a
      * host loading them side by side shows a server's streams as soon as that server answers,
-     * and one that is slow or down holds up nobody but itself. A single hoster holding every
-     * stream would instead withhold all of them until the slowest backend finished.
+     * and one that is slow or down holds up nobody but itself. A single Miro hoster would
+     * wait for every Miro provider before returning any streams.
      */
     override suspend fun getHosterList(episode: SEpisode): List<Hoster> {
         val enabled = preferences.enabledServerNames
         return RentaroExtractor.SERVER_DISPLAY_NAMES
             .filter { it in enabled }
-            .map { server -> Hoster(hosterUrl = episode.url, hosterName = server) }
+            .flatMap { server ->
+                if (server == Movir.SERVER_NAME) {
+                    Movir.hosters(episode.url, preferences.enabledMiroProviders)
+                } else {
+                    listOf(Hoster(hosterUrl = episode.url, hosterName = server))
+                }
+            }
     }
 
-    /** The streams of one server, named by [Hoster.hosterName] for the episode in [Hoster.hosterUrl]. */
+    /** Resolves just this hoster, not other providers in the same family. */
     @RequiresApi(Build.VERSION_CODES.N)
-    override suspend fun getVideoList(hoster: Hoster): List<Video> = videosFlow(hoster.hosterUrl, setOf(hoster.hosterName)).last()
+    override suspend fun getVideoList(hoster: Hoster): List<Video> {
+        val miroProvider = hoster.internalData.takeIf { hoster.hosterName.startsWith("${Movir.SERVER_NAME}/") }
+        return videosFlow(
+            episodeUrl = hoster.hosterUrl,
+            servers = setOf(if (miroProvider != null) Movir.SERVER_NAME else hoster.hosterName),
+            miroProviders = miroProvider?.let { setOf(it) } ?: preferences.enabledMiroProviders,
+        ).last()
+    }
 
     /**
-     * Streams for [episode] from every enabled server, emitted as backend results are collected.
+     * Streams for [episode] from every enabled server, including individual Miro provider batches.
      *
      * Backend families are started concurrently and differ widely in cost, so joining them all
      * before returning can withhold usable streams until the slowest enabled path finishes. Hosts
      * that recognise [ProgressiveVideoSource] collect this instead and can start playback before
      * every backend has completed. Lib 16 hosts that list hosters never call it; they get the same
-     * streams one server at a time through [getHosterList] and [getVideoList].
+     * streams one hoster at a time through [getHosterList] and [getVideoList].
      *
      * Emissions are cumulative and fully ordered; the last one is the whole list.
      */
@@ -691,7 +704,11 @@ class Rentaro :
     override fun getVideoListFlow(episode: SEpisode): Flow<List<Video>> = videosFlow(episode.url, preferences.enabledServerNames)
 
     @RequiresApi(Build.VERSION_CODES.N)
-    private fun videosFlow(episodeUrl: String, servers: Set<String>): Flow<List<Video>> {
+    private fun videosFlow(
+        episodeUrl: String,
+        servers: Set<String>,
+        miroProviders: Set<String> = preferences.enabledMiroProviders,
+    ): Flow<List<Video>> {
         val (path, extraDataEncoded) = episodeUrl.split("#", limit = 2)
         val (title, year, imdbId) =
             extraDataEncoded.parseAs<Triple<String, String, String>>()
@@ -709,7 +726,7 @@ class Rentaro :
             enabledCineJoyServers = preferences.enabledCineJoyServers,
             enabledScreenscapeLanguages = preferences.enabledScreenscapeLanguages,
             enabledScreenscapeServers = preferences.enabledScreenscapeServers,
-            enabledMiroProviders = preferences.enabledMiroProviders,
+            enabledMiroProviders = miroProviders,
         )
     }
 
@@ -937,6 +954,18 @@ class Rentaro :
                     putStringSet(PREF_NEXUS_PROVIDERS_KEY, prunedArt)
                 }
                 putBoolean(PREF_NITRO_PRUNE_20261219_KEY, true)
+            }.apply()
+        }
+
+        // Add just the two new Art defaults once. Keep other selections, including an
+        // intentionally empty set, and honor any opt-outs made after the update.
+        if (!getBoolean(PREF_ART_HUB_OPT_IN_KEY, false)) {
+            val storedArt = getStringSet(PREF_NEXUS_PROVIDERS_KEY, null)
+            edit().apply {
+                if (!storedArt.isNullOrEmpty()) {
+                    putStringSet(PREF_NEXUS_PROVIDERS_KEY, storedArt + RentaroExtractor.NEXUS_HUB_PROVIDERS)
+                }
+                putBoolean(PREF_ART_HUB_OPT_IN_KEY, true)
             }.apply()
         }
 
@@ -1248,6 +1277,8 @@ class Rentaro :
         /** One-shot pruning of Art/Nitro after removing it from the default set (19 Dec 2026). */
         private const val PREF_NITRO_PRUNE_20261219_KEY = "pref_nitro_prune_20261219"
 
+        private const val PREF_ART_HUB_OPT_IN_KEY = "pref_art_hub_opt_in"
+
         /** One-shot pruning of newly offline CineJoy servers (e.g. Polaris) (19 Dec 2026). */
         private const val PREF_CINEJOY_OFFLINE_PRUNE_20261219_KEY = "pref_cinejoy_offline_prune_20261219"
 
@@ -1258,9 +1289,6 @@ class Rentaro :
          * One-shot marker for resetting the Art provider selection to the
          * playback-verified default. Set once so a later hand-picked selection
          * survives future updates.
-         *
-         * Bumped when the default itself changes, since the previous marker is
-         * already spent on installs that took the earlier set.
          */
         private const val PREF_NEXUS_PROVIDERS_RESET_KEY = "pref_nexus_providers_reset_v4"
 

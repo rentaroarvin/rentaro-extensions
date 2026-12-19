@@ -67,11 +67,12 @@ interface ProgressiveVideoSource : AnimeSource {
 Every emission is cumulative and fully ordered, so a host can treat the latest as
 the whole list without merging anything. Playback can begin before every enabled
 provider has finished, and the picker fills in as more results are published.
+Miro publishes each enabled provider's results separately.
 
 This is **opt-in and detected with `is`**, exactly as `ConfigurableAnimeSource`
-already is. A host that does not know the interface keeps calling
-`getVideoList`, which returns the flow's terminal emission — the same list, in
-the same order.
+already is. A lib 16 host that lists hosters instead calls `getVideoList` per
+hoster. Miro appears as separate `Miro/<provider>` entries on those hosts, so
+each provider can finish without waiting for the others.
 
 The interface is declared in `lib/hostapi` because `aniyomi-extensions-lib` does
 not ship it. That module is consumed with `compileOnly`, so the class is
@@ -125,7 +126,8 @@ The debug APK is written under
 `src/en/rentaro/build/outputs/apk/debug/`. Its `v16.<code>` suffix is derived
 from the extension library major version and `extVersionCode`. The extension
 targets extensions-lib 16 (`com.github.aniyomiorg:extensions-lib:v16`), which lists
-streams through hosters; Rentaro offers one hoster per enabled server.
+streams through hosters; Rentaro offers one hoster per enabled server, or one per
+enabled provider for Miro.
 
 ## Publishing
 
