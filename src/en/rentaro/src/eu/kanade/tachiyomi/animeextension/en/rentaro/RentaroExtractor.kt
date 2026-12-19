@@ -987,18 +987,24 @@ class RentaroExtractor(
             }
             if (playable.isEmpty() && expanded.isNotEmpty()) return emptyList()
 
+            if (shouldKeepMasterPlaylist(playlist, null, playable)) {
+                val top = playable.first()
+                return listOf(
+                    Video(
+                        videoUrl = playlist,
+                        videoTitle = top.videoTitle,
+                        headers = top.headers ?: streamHeaders,
+                        subtitleTracks = top.subtitleTracks,
+                    ),
+                )
+            }
+
             // Players that pick a parser from the URL rather than the response
-            // get it wrong on two of these servers, because neither variant URL
-            // looks like HLS: Nebula's end ".jpg" and are served as image/jpeg,
-            // and Solara's are a bare "/m3u8?=<token>" with no extension. Both
-            // are genuine HLS - Nebula's segments are fMP4 behind .jpg/.png
-            // names, Solara's are MPEG-TS served as text/css - so the media is
-            // fine and only the detection is wrong.
-            //
-            // A "#.m3u8" fragment makes the URL self-describing without altering
-            // the request: a fragment is never sent to the server, and relative
-            // segment URIs still resolve against the same base. Verified against
-            // both CDNs, which answer identically with and without it.
+            // get it wrong when a variant URL has no HLS extension, such as a
+            // bare "/m3u8?=<token>" route. A "#.m3u8" fragment makes the URL
+            // self-describing without altering the request, since a fragment is
+            // never sent to the server and relative segment URIs still resolve
+            // against the same base.
             return playable.map { video ->
                 val hinted = hlsHintedUrl(video.videoUrl)
                 if (hinted == null) {
@@ -1141,6 +1147,41 @@ class RentaroExtractor(
         if (path.endsWith(".m3u8", ignoreCase = true)) return null
         if (path.endsWith(".mpd", ignoreCase = true)) return null
         return "$url#.m3u8"
+    }
+
+    /**
+     * Returns true when a master playlist should be handed to the player whole instead of expanded:
+     *
+     * - FFmpeg/mpv's HLS probe ignores `#fragment` and rejects variant or external audio URLs that
+     *   carry a non-HLS extension (such as Nebula's `playlist.jpg` served as `image/jpeg`), whereas
+     *   opening the `.m3u8` master directly lets the HLS demuxer read those sub-playlists natively.
+     * - A single-variant master with separate `#EXT-X-MEDIA:TYPE=AUDIO` tracks (such as Flux's
+     *   Milky Way per-resolution masters or Jay's Light) gains no extra quality rows from expansion,
+     *   while splitting tears audio tracks out into separate external loads.
+     */
+    internal fun shouldKeepMasterPlaylist(
+        masterUrl: String,
+        masterContentType: String?,
+        variants: List<Video>,
+    ): Boolean {
+        if (variants.isEmpty()) return false
+        val masterPath = masterUrl.substringBefore('#').substringBefore('?')
+        val masterIsNativeHls = masterPath.endsWith(".m3u8", ignoreCase = true) ||
+            masterContentType.orEmpty().contains("mpegurl", ignoreCase = true)
+        if (!masterIsNativeHls) return false
+        val singleWithAudio = variants.size == 1 && variants.first().audioTracks.isNotEmpty()
+        val disguisedChild = variants.any { video ->
+            hasDisguisedHlsExtension(video.videoUrl) ||
+                video.audioTracks.any { track -> hasDisguisedHlsExtension(track.url) }
+        }
+        return singleWithAudio || disguisedChild
+    }
+
+    private fun hasDisguisedHlsExtension(url: String): Boolean {
+        val path = url.substringBefore('#').substringBefore('?')
+        val lastSegment = path.substringAfterLast('/')
+        val ext = lastSegment.substringAfterLast('.', "").lowercase()
+        return ext in DISGUISED_HLS_EXTENSIONS
     }
 
     /**
@@ -1297,14 +1338,18 @@ class RentaroExtractor(
             )
         }.getOrDefault(emptyList())
 
-        // This CDN disguises HLS as images: the variant playlists are named
-        // "playlist.jpg", their segments "playlist_NNN.jpg", and every one is
-        // served as image/jpeg. The media is genuine fMP4, so only a player that
-        // picks its parser from the URL is misled.
-        //
-        // A "#.m3u8" fragment makes the URL self-describing without altering the
-        // request, since a fragment is never sent to the server and relative
-        // segment URIs still resolve against the same base.
+        if (shouldKeepMasterPlaylist(playlist, null, expanded)) {
+            val top = expanded.first()
+            return listOf(
+                Video(
+                    videoUrl = playlist,
+                    videoTitle = top.videoTitle,
+                    headers = top.headers ?: streamHeaders,
+                    subtitleTracks = top.subtitleTracks,
+                ),
+            )
+        }
+
         return expanded.map { video ->
             val hinted = hlsHintedUrl(video.videoUrl)
             if (hinted == null) {
@@ -2443,14 +2488,26 @@ class RentaroExtractor(
                 if (!head.startsWith("#EXTM3U")) return emptyList()
                 if ("#EXT-X-STREAM-INF:" !in head) return singlePlaylist(fallbackQuality ?: "Auto")
 
-                playlistUtils.extractFromHls(
+                val parsed = playlistUtils.extractFromHls(
                     response = response,
                     playlistUrl = url,
                     headers = streamHeaders,
                     videoNameGen = { variant -> label(hlsHeightLabel(variant)) },
                     subtitleList = subtitles,
-                )
-            }.filterNot { it.videoUrl == url }
+                ).filterNot { it.videoUrl == url }
+                if (shouldKeepMasterPlaylist(url, response.header("Content-Type"), parsed)) {
+                    val top = parsed.first()
+                    return listOf(
+                        Video(
+                            videoUrl = if (hinted) hlsHintedUrl(url) ?: url else url,
+                            videoTitle = top.videoTitle,
+                            headers = streamHeaders,
+                            subtitleTracks = top.subtitleTracks,
+                        ),
+                    )
+                }
+                parsed
+            }
         } catch (_: IOException) {
             return emptyList()
         }
@@ -2872,9 +2929,13 @@ class RentaroExtractor(
         return coroutineScope {
             val subtitles = async { fluxSubtitles(media, subLimit) }
             val challenge = AtomicReference<Throwable?>(null)
-            val links = FLUX_SERVERS.parallelCatchingFlatMap { server ->
+            val streamHeaders = headers.newBuilder()
+                .set("Referer", "$FLUX_ORIGIN/")
+                .set("Origin", FLUX_ORIGIN)
+                .build()
+            val videos = FLUX_SERVERS.parallelCatchingFlatMap { server ->
                 try {
-                    fluxLinks(server, media)
+                    fluxServerVideos(server, media, subtitles, streamHeaders)
                 } catch (e: IOException) {
                     if (e.isCloudflareChallengeError()) challenge.compareAndSet(null, e)
                     throw e
@@ -2883,42 +2944,64 @@ class RentaroExtractor(
                     throw e
                 }
             }
-            if (links.isEmpty()) {
+            if (videos.isEmpty()) {
                 subtitles.cancel()
                 challenge.get()?.let { throw it }
                 return@coroutineScope emptyList()
             }
-            val tracks = subtitles.await()
-            val streamHeaders = headers.newBuilder()
-                .set("Referer", "$FLUX_ORIGIN/")
-                .set("Origin", FLUX_ORIGIN)
-                .build()
-            links.parallelCatchingFlatMap { link ->
-                if (link.type == "hls" || link.type == "m3u8") {
-                    hlsRows(
-                        url = link.url,
-                        streamHeaders = streamHeaders,
-                        subtitles = tracks,
-                        hinted = true,
-                        fallbackQuality = link.height?.let { "${it}p" } ?: "Auto",
-                    ) { height ->
-                        val resolvedHeight = height.takeIf { it != "Auto" } ?: link.height?.let { "${it}p" } ?: "Auto"
-                        fluxLabel(link.server, resolvedHeight, tracks.size, "HLS")
-                    }
-                } else if (link.type == "dash" || link.type == "mpd") {
-                    fluxDashVideos(link, streamHeaders, tracks)
-                } else {
-                    listOf(
-                        Video(
-                            videoUrl = link.url,
-                            videoTitle = fluxLabel(link.server, link.height?.let { "${it}p" } ?: "Auto", tracks.size, "MP4"),
-                            headers = streamHeaders,
-                            subtitleTracks = tracks,
-                        ),
-                    )
-                }
-            }
+            videos
         }
+    }
+
+    /**
+     * Resolves one Flux server all the way to playable rows. Milky Way rotates across a pool of
+     * Cloudflare Workers proxies where some workers answer HTTP 451; retrying with a fresh token
+     * rotates onto a live worker without retrying servers that cleanly report no links.
+     */
+    private suspend fun fluxServerVideos(
+        server: FluxServer,
+        media: FluxMedia,
+        subtitles: Deferred<List<Track>>,
+        streamHeaders: Headers,
+    ): List<Video> {
+        repeat(FLUX_SERVER_ATTEMPTS) {
+            val links = fluxLinks(server, media)
+            if (links.isEmpty()) return emptyList()
+            val tracks = subtitles.await()
+            val resolved = links.parallelCatchingFlatMap { link ->
+                fluxLinkVideos(link, streamHeaders, tracks)
+            }
+            if (resolved.isNotEmpty()) return resolved
+        }
+        return emptyList()
+    }
+
+    private suspend fun fluxLinkVideos(
+        link: FluxLink,
+        streamHeaders: Headers,
+        tracks: List<Track>,
+    ): List<Video> = if (link.type == "hls" || link.type == "m3u8") {
+        hlsRows(
+            url = link.url,
+            streamHeaders = streamHeaders,
+            subtitles = tracks,
+            hinted = true,
+            fallbackQuality = link.height?.let { "${it}p" } ?: "Auto",
+        ) { height ->
+            val resolvedHeight = height.takeIf { it != "Auto" } ?: link.height?.let { "${it}p" } ?: "Auto"
+            fluxLabel(link.server, resolvedHeight, tracks.size, "HLS")
+        }
+    } else if (link.type == "dash" || link.type == "mpd") {
+        fluxDashVideos(link, streamHeaders, tracks)
+    } else {
+        listOf(
+            Video(
+                videoUrl = link.url,
+                videoTitle = fluxLabel(link.server, link.height?.let { "${it}p" } ?: "Auto", tracks.size, "MP4"),
+                headers = streamHeaders,
+                subtitleTracks = tracks,
+            ),
+        )
     }
 
     /**
@@ -4740,8 +4823,15 @@ class RentaroExtractor(
         private const val FLUX_SUBTITLE_PATH = "subtitle"
 
         private const val FLUX_TOKEN_ATTEMPTS = 2
+        private const val FLUX_SERVER_ATTEMPTS = 3
         private const val FLUX_DASH_CACHE_PREFIX = "rentaro-flux-"
         private const val FLUX_DASH_CACHE_TTL_MS = 24 * 60 * 60 * 1000L
+
+        /** Non-HLS asset extensions used by disguised CDNs that FFmpeg's HLS probe rejects. */
+        private val DISGUISED_HLS_EXTENSIONS = setOf(
+            "jpg", "jpeg", "png", "webp", "gif", "bmp", "ico", "svg",
+            "css", "js", "html", "htm", "txt",
+        )
 
         private class FluxServer(val key: String, val label: String)
 
