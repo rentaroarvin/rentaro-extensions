@@ -6,13 +6,14 @@ import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.util.asJsoup
-import keiyoushi.utils.UrlUtils
 import keiyoushi.utils.bodyString
 import keiyoushi.utils.commonEmptyHeaders
 import keiyoushi.utils.parallelMapNotNullBlocking
 import okhttp3.Headers
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
+import okhttp3.Response
 import java.io.File
 import kotlin.math.abs
 
@@ -93,11 +94,43 @@ class PlaylistUtils(private val client: OkHttpClient, private val headers: Heade
     ): List<Video> {
         val masterHeaders = masterHeadersGen(headers, referer)
 
-        val masterPlaylist = client.newCall(GET(playlistUrl, masterHeaders))
-            .execute().use { response ->
-                if (!response.isSuccessful) return emptyList()
-                response.body.string()
-            }
+        return client.newCall(GET(playlistUrl, masterHeaders)).execute().use { response ->
+            parseHls(
+                response,
+                playlistUrl,
+                masterHeaders,
+                { url -> videoHeadersGen(headers, referer, url) },
+                videoNameGen,
+                subtitleList,
+                audioList,
+                toStandardQuality,
+            )
+        }
+    }
+
+    /** Reads an already fetched playlist. The caller owns [response]. */
+    fun extractFromHls(
+        response: Response,
+        playlistUrl: String,
+        headers: Headers,
+        videoNameGen: (String) -> String,
+        subtitleList: List<Track>,
+    ): List<Video> = parseHls(response, playlistUrl, headers, { headers }, videoNameGen, subtitleList, emptyList(), ::stnQuality)
+
+    private fun parseHls(
+        response: Response,
+        playlistUrl: String,
+        masterHeaders: Headers,
+        videoHeadersGen: (String) -> Headers,
+        videoNameGen: (String) -> String,
+        subtitleList: List<Track>,
+        audioList: List<Track>,
+        toStandardQuality: (String) -> String,
+    ): List<Video> {
+        if (!response.isSuccessful) return emptyList()
+        // Relative variants and renditions resolve against the URL that served the playlist.
+        val baseUrl = response.request.url
+        val masterPlaylist = response.body.string()
         if (!masterPlaylist.trimStart('\uFEFF', ' ', '\r', '\n', '\t').startsWith("#EXTM3U", ignoreCase = true)) {
             return emptyList()
         }
@@ -116,10 +149,10 @@ class PlaylistUtils(private val client: OkHttpClient, private val headers: Heade
         }
 
         // Get subtitles
-        val subtitleTracks = subtitleList + parseMediaTracks(masterPlaylist, "SUBTITLES", playlistUrl)
+        val subtitleTracks = subtitleList + parseMediaTracks(masterPlaylist, "SUBTITLES", baseUrl)
 
         // Get audio tracks
-        val audioTracks = audioList + parseMediaTracks(masterPlaylist, "AUDIO", playlistUrl)
+        val audioTracks = audioList + parseMediaTracks(masterPlaylist, "AUDIO", baseUrl)
 
         /*
          * Stream might have multiple sub-streams separated by [PLAYLIST_SEPARATOR]. Template:
@@ -190,14 +223,14 @@ class PlaylistUtils(private val client: OkHttpClient, private val headers: Heade
                 .takeIf { it.isNotBlank() }
                 ?: "Video"
 
-            val videoUrl = stream.substringAfter("\n").substringBefore("\n").let { url ->
-                UrlUtils.fixUrl(url, playlistUrl)?.trimEnd()
-            } ?: return@mapNotNull null
+            val uri = stream.substringAfter('\n', "").substringBefore('\n').trim()
+            if (uri.isEmpty() || uri.startsWith('#')) return@mapNotNull null
+            val videoUrl = baseUrl.resolve(uri)?.toString() ?: return@mapNotNull null
 
             bandwidth to Video(
                 videoUrl = videoUrl,
                 videoTitle = videoNameGen(streamName),
-                headers = videoHeadersGen(headers, referer, videoUrl),
+                headers = videoHeadersGen(videoUrl),
                 subtitleTracks = subtitleTracks,
                 audioTracks = audioTracks,
             )
@@ -391,7 +424,7 @@ class PlaylistUtils(private val client: OkHttpClient, private val headers: Heade
     private fun parseMediaTracks(
         masterPlaylist: String,
         type: String,
-        playlistUrl: String,
+        baseUrl: HttpUrl,
     ): List<Track> = EXT_X_MEDIA_REGEX.findAll(masterPlaylist).mapNotNull { match ->
         val attributes = match.groupValues[1]
         if (MEDIA_TYPE_REGEX.find(attributes)?.groupValues?.get(1) != type) return@mapNotNull null
@@ -404,7 +437,7 @@ class PlaylistUtils(private val client: OkHttpClient, private val headers: Heade
             ?: MEDIA_LANGUAGE_REGEX.find(attributes)?.groupValues?.get(1)
             ?: return@mapNotNull null
 
-        Track(UrlUtils.fixUrl(uri, playlistUrl) ?: return@mapNotNull null, name)
+        Track(baseUrl.resolve(uri)?.toString() ?: return@mapNotNull null, name)
     }.toList()
 
     private fun formatBytes(bytes: Long?): String = when {

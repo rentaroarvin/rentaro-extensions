@@ -48,6 +48,13 @@ internal object MiroSession {
         PRIME("https://embdmstrplayer.com", "https://embdmstrplayer.com/", 210_000L),
         LARI("https://cinesrc.st", "https://cinesrc.st/", 180_000L),
         CINEMAOS("https://cinemaos.tech", "https://cinemaos.tech/", 180_000L),
+        ;
+
+        // Lib 16 hosters can resolve independently. Queue duplicate visits to this site
+        // without blocking the other sites' WebViews.
+        private val sessionLock = Mutex()
+
+        suspend fun <T> withSession(block: suspend () -> T): T = sessionLock.withLock { block() }
     }
 
     /** What a finished page reported, plus the cookies it set on the hosts it touched. */
@@ -65,7 +72,6 @@ internal object MiroSession {
     private const val BRIDGE = "__miro_session__"
     private const val VIEW_WIDTH = 1440
     private const val VIEW_HEIGHT = 900
-    private val sessionLock = Mutex()
 
     private const val DESKTOP_PROFILE =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) " +
@@ -556,7 +562,7 @@ internal object MiroSession {
      * same origin it would get from `movir.lol`.
      */
     @SuppressLint("SetJavaScriptEnabled")
-    suspend fun collect(site: Site, pageUrl: String, referer: String): Snapshot? = sessionLock.withLock {
+    suspend fun collect(site: Site, pageUrl: String, referer: String): Snapshot? = site.withSession {
         withContext(Dispatchers.Main) {
             val handler = Handler(Looper.getMainLooper())
             var view: WebView? = null
@@ -564,7 +570,7 @@ internal object MiroSession {
                 suspendCancellableCoroutine { continuation ->
                     var settled = false
                     fun finish(payload: String?) {
-                        if (settled) return
+                        if (settled || !continuation.isActive) return
                         settled = true
                         handler.removeCallbacksAndMessages(null)
                         val snapshot = payload?.let { parseSnapshot(site, it) }
@@ -608,7 +614,6 @@ internal object MiroSession {
                         }
                     }
 
-                    continuation.invokeOnCancellation { handler.post { finish(null) } }
                     handler.postDelayed({ finish(null) }, site.timeoutMs)
                     webView.loadUrl(
                         pageUrl,

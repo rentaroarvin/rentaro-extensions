@@ -928,7 +928,7 @@ class RentaroExtractor(
         }
     }
 
-    private suspend fun cineJoyVideosForStream(
+    internal suspend fun cineJoyVideosForStream(
         server: String,
         stream: CineJoyStreamDto,
         externalSubtitles: List<Track>,
@@ -975,12 +975,17 @@ class RentaroExtractor(
                 )
             }.getOrDefault(emptyList())
 
-            // Non-.m3u8 masters (e.g. Lisbon's .txt playlists) can return HTTP 200 while every
-            // variant 404s; height-labeled rows skip [withResolutions], so check one variant first.
-            val masterPath = playlist.substringBefore('?').substringBefore('#')
-            if (expanded.isNotEmpty() && !masterPath.endsWith(".m3u8", ignoreCase = true)) {
-                if (!cineJoyVariantPlayable(expanded.first().videoUrl, streamHeaders)) return emptyList()
+            // A non-.m3u8 master can list a dead rendition alongside playable ones. Don't let
+            // the highest-bitrate variant decide whether the entire server is shown.
+            val masterPath = playlist.substringBefore('#').substringBefore('?')
+            val playable = if (!masterPath.endsWith(".m3u8", ignoreCase = true)) {
+                expanded.parallelMapNotNull { video ->
+                    video.takeIf { it.videoUrl == playlist || cineJoyVariantPlayable(it.videoUrl, streamHeaders) }
+                }
+            } else {
+                expanded
             }
+            if (playable.isEmpty() && expanded.isNotEmpty()) return emptyList()
 
             // Players that pick a parser from the URL rather than the response
             // get it wrong on two of these servers, because neither variant URL
@@ -994,7 +999,7 @@ class RentaroExtractor(
             // the request: a fragment is never sent to the server, and relative
             // segment URIs still resolve against the same base. Verified against
             // both CDNs, which answer identically with and without it.
-            return expanded.map { video ->
+            return playable.map { video ->
                 val hinted = hlsHintedUrl(video.videoUrl)
                 if (hinted == null) {
                     video
@@ -2405,16 +2410,13 @@ class RentaroExtractor(
     /**
      * The rows of one HLS stream, or none when the URL does not answer with a playlist.
      *
-     * The playlist is read here first because [PlaylistUtils] takes any answer for one: a relay asked
-     * too often answers 429 "upstream error", and an API can name a stream for a title it does not
-     * carry (the page behind it is a 404). Either would be listed as a stream that cannot play. Only
-     * a positive answer drops a stream, and only the head is read, since a media playlist of a film
-     * can take a relay ten seconds to produce in full.
+     * Read only the head of a media playlist, which can be slow to download in full. For a master
+     * playlist, expand the variants from the same response rather than requesting it again.
      *
      * [label] turns a height ("720p", or "Auto" when the playlist names none) into the row's name.
      * [hinted] marks a media playlist whose URL carries no `.m3u8`, as [hlsHintedUrl] does.
      */
-    private suspend fun hlsRows(
+    internal suspend fun hlsRows(
         url: String,
         streamHeaders: Headers,
         subtitles: List<Track>,
@@ -2422,50 +2424,38 @@ class RentaroExtractor(
         fallbackQuality: String? = null,
         label: (String) -> String,
     ): List<Video> {
-        val head = try {
-            client.newCall(GET(url, streamHeaders)).awaitSuccess().use { it.peekBody(HLS_HEAD_BYTES).string() }
-        } catch (_: HttpException) {
-            return emptyList()
+        fun singlePlaylist(quality: String): List<Video> {
+            val playable = if (hinted) hlsHintedUrl(url) ?: url else url
+            return listOf(
+                Video(
+                    videoUrl = playable,
+                    videoTitle = label(quality),
+                    headers = streamHeaders,
+                    subtitleTracks = subtitles,
+                ),
+            )
+        }
+
+        val variants = try {
+            client.newCall(GET(url, streamHeaders)).await().use { response ->
+                if (!response.isSuccessful) return emptyList()
+                val head = response.peekBody(HLS_HEAD_BYTES).string().trimStart('\uFEFF', ' ', '\r', '\n', '\t')
+                if (!head.startsWith("#EXTM3U")) return emptyList()
+                if ("#EXT-X-STREAM-INF:" !in head) return singlePlaylist(fallbackQuality ?: "Auto")
+
+                playlistUtils.extractFromHls(
+                    response = response,
+                    playlistUrl = url,
+                    headers = streamHeaders,
+                    videoNameGen = { variant -> label(hlsHeightLabel(variant)) },
+                    subtitleList = subtitles,
+                )
+            }.filterNot { it.videoUrl == url }
         } catch (_: IOException) {
             return emptyList()
         }
-        if (!head.trimStart().startsWith("#EXTM3U")) return emptyList()
-
-        // A media playlist is one stream of unknown height, which the probe in [withResolutions] fills in.
-        if ("#EXT-X-STREAM-INF" !in head) {
-            val playable = if (hinted) hlsHintedUrl(url) ?: url else url
-            return listOf(
-                Video(
-                    videoUrl = playable,
-                    videoTitle = label(fallbackQuality ?: "Auto"),
-                    headers = streamHeaders,
-                    subtitleTracks = subtitles,
-                ),
-            )
-        }
-
-        // The master is fetched again here. If that second answer is not a playlist, the library
-        // returns the master's own URL as a stream, which no variant of a real master ever is.
-        val variants = runCatching {
-            playlistUtils.extractFromHls(
-                playlistUrl = url,
-                videoNameGen = { variant -> label(hlsHeightLabel(variant)) },
-                subtitleList = subtitles,
-                masterHeaders = streamHeaders,
-                videoHeaders = streamHeaders,
-            )
-        }.getOrDefault(emptyList()).filterNot { it.videoUrl == url }
         if (variants.isEmpty()) {
-            if (fallbackQuality == null) return emptyList()
-            val playable = if (hinted) hlsHintedUrl(url) ?: url else url
-            return listOf(
-                Video(
-                    videoUrl = playable,
-                    videoTitle = label(fallbackQuality),
-                    headers = streamHeaders,
-                    subtitleTracks = subtitles,
-                ),
-            )
+            return fallbackQuality?.let(::singlePlaylist).orEmpty()
         }
         if (!hinted) return variants
         return variants.map { video ->
@@ -2905,7 +2895,13 @@ class RentaroExtractor(
                 .build()
             links.parallelCatchingFlatMap { link ->
                 if (link.type == "hls" || link.type == "m3u8") {
-                    hlsRows(link.url, streamHeaders, tracks, hinted = true) { height ->
+                    hlsRows(
+                        url = link.url,
+                        streamHeaders = streamHeaders,
+                        subtitles = tracks,
+                        hinted = true,
+                        fallbackQuality = link.height?.let { "${it}p" } ?: "Auto",
+                    ) { height ->
                         val resolvedHeight = height.takeIf { it != "Auto" } ?: link.height?.let { "${it}p" } ?: "Auto"
                         fluxLabel(link.server, resolvedHeight, tracks.size, "HLS")
                     }
