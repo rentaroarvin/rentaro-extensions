@@ -5,7 +5,11 @@ import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.network.await
-import keiyoushi.utils.parallelCatchingFlatMap
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -27,6 +31,7 @@ import org.jsoup.nodes.Document
 import java.text.Normalizer
 import java.text.SimpleDateFormat
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
 /** HollyMovieHD's public WordPress catalogue and GoodStream playback chain, exposed as Aki. */
@@ -71,18 +76,36 @@ internal class HollyMovieHd(
             .sortedBy { !it.lang.startsWith("English", true) }
             .take(subLimit.coerceAtLeast(0))
 
-        return iframeUrls(result.iframes)
+        val iframes = iframeUrls(result.iframes)
             .mapNotNull { it.toHttpUrlOrNull() }
             .filter { it.host == GOODSTREAM_HOST || it.host.endsWith(".$GOODSTREAM_HOST") }
             .distinct()
-            .parallelCatchingFlatMap { iframe ->
-                val embed = iframe.newBuilder().apply {
-                    player.attr("data-thumb").takeIf { it.isNotBlank() }?.let { addQueryParameter("poster", it) }
-                    subtitles.firstOrNull { it.lang.equals("English", true) }?.let { addQueryParameter("sub", it.url) }
-                }.build()
-                embedStreams(embed, pageUrl, subtitles, subLimit)
-            }
-            .distinctBy { it.url }
+        if (iframes.isEmpty()) return emptyList()
+
+        // Keep working embeds, cancel cooperatively, and surface verification gates if nothing opens.
+        val verification = AtomicReference<ProviderVerificationRequired?>(null)
+        val streams = coroutineScope {
+            iframes.map { iframe ->
+                async(Dispatchers.IO) {
+                    val embed = iframe.newBuilder().apply {
+                        player.attr("data-thumb").takeIf { it.isNotBlank() }?.let { addQueryParameter("poster", it) }
+                        subtitles.firstOrNull { it.lang.equals("English", true) }?.let { addQueryParameter("sub", it.url) }
+                    }.build()
+                    try {
+                        embedStreams(embed, pageUrl, subtitles, subLimit)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: ProviderVerificationRequired) {
+                        verification.compareAndSet(null, e)
+                        emptyList()
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                }
+            }.awaitAll().flatten()
+        }.distinctBy { it.url }
+        if (streams.isEmpty()) verification.get()?.let { throw it }
+        return streams
     }
 
     /**

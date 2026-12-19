@@ -131,16 +131,17 @@ internal class Vumeto(
                 ?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
         } catch (_: HttpException) {
             null
-        } catch (_: IOException) {
-            null
-        } catch (_: ProviderVerificationRequired) {
+        } catch (e: IOException) {
+            if (e.isCloudflareChallengeError()) throw e
             null
         } catch (_: SerializationException) {
             null
         }
-        val origin = discovered ?: DEFAULT_PLAYER_ORIGIN
-        cachedPlayerOrigin.compareAndSet(null, origin)
-        return origin
+        if (discovered != null) {
+            cachedPlayerOrigin.compareAndSet(null, discovered)
+            return discovered
+        }
+        return DEFAULT_PLAYER_ORIGIN
     }
 
     private suspend fun protectedResponse(request: Request): Response {
@@ -521,13 +522,26 @@ internal class Vumeto(
                     subtitleList = subtitles,
                     masterHeaders = mediaHeaders,
                     videoHeaders = mediaHeaders,
-                )
+                ).map { video ->
+                    val taggedUrl = ensureHlsFragment(video.videoUrl)
+                    if (taggedUrl == video.videoUrl) {
+                        video
+                    } else {
+                        Video(
+                            videoUrl = taggedUrl,
+                            videoTitle = video.videoTitle,
+                            headers = video.headers,
+                            subtitleTracks = video.subtitleTracks,
+                            audioTracks = video.audioTracks,
+                        )
+                    }
+                }
             }.getOrDefault(emptyList())
             if (expanded.isNotEmpty()) return expanded
 
             return listOf(
                 Video(
-                    videoUrl = mediaUrl,
+                    videoUrl = ensureHlsFragment(mediaUrl),
                     videoTitle = formatLabel(provider.label, fallbackQuality, language, "HLS", hevc, subtitles.size),
                     headers = mediaHeaders,
                     subtitleTracks = subtitles,

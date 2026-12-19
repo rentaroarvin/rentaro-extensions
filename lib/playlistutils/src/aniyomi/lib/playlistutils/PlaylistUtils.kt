@@ -5,11 +5,11 @@ import eu.kanade.tachiyomi.animesource.model.Track
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.awaitSuccess
+import eu.kanade.tachiyomi.util.asJsoup
 import keiyoushi.utils.UrlUtils
 import keiyoushi.utils.bodyString
 import keiyoushi.utils.commonEmptyHeaders
 import keiyoushi.utils.parallelMapNotNullBlocking
-import keiyoushi.utils.useAsJsoup
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -94,7 +94,13 @@ class PlaylistUtils(private val client: OkHttpClient, private val headers: Heade
         val masterHeaders = masterHeadersGen(headers, referer)
 
         val masterPlaylist = client.newCall(GET(playlistUrl, masterHeaders))
-            .execute().bodyString()
+            .execute().use { response ->
+                if (!response.isSuccessful) return emptyList()
+                response.body.string()
+            }
+        if (!masterPlaylist.trimStart('\uFEFF', ' ', '\r', '\n', '\t').startsWith("#EXTM3U", ignoreCase = true)) {
+            return emptyList()
+        }
 
         // Check if there isn't multiple streams available
         if (PLAYLIST_SEPARATOR !in masterPlaylist) {
@@ -338,7 +344,14 @@ class PlaylistUtils(private val client: OkHttpClient, private val headers: Heade
         val mpdHeaders = mpdHeadersGen(headers, referer)
 
         val doc = client.newCall(GET(mpdUrl, mpdHeaders))
-            .execute().useAsJsoup()
+            .execute().use { response ->
+                if (!response.isSuccessful) return emptyList()
+                val head = response.peekBody(4096).string().trimStart('\uFEFF', ' ', '\r', '\n', '\t')
+                val looksLikeMpd = head.startsWith("<mpd", ignoreCase = true) ||
+                    (head.startsWith("<?xml", ignoreCase = true) && head.contains("<mpd", ignoreCase = true))
+                if (!looksLikeMpd) return emptyList()
+                response.asJsoup()
+            }
 
         // Get audio tracks
         val audioTracks = audioList + doc.select("Representation[mimetype~=audio]").map { audioSrc ->

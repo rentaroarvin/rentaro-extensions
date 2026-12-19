@@ -81,7 +81,10 @@ internal object StreamProbe {
             return Failed(gone = false)
         }
         return response.use {
-            if (!it.isSuccessful) return@use Failed(gone = it.code == 403 || it.code == 404 || it.code == 410 || it.code >= 500)
+            if (!it.isSuccessful) {
+                val gone = it.code == 403 || it.code == 404 || it.code == 410 || it.code == 451 || it.code >= 500
+                return@use Failed(gone = gone)
+            }
             runCatching {
                 val source = it.body.source()
                 source.request(limit.toLong())

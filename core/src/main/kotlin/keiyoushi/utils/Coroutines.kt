@@ -1,6 +1,7 @@
 package keiyoushi.utils
 
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -66,7 +67,8 @@ suspend inline fun <A, B> Iterable<A>.parallelCatchingFlatMap(crossinline f: sus
         async {
             try {
                 f(it)
-            } catch (e: Throwable) {
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 Log.e("Coroutines", "An error occurred in parallelCatchingFlatMap", e)
                 emptyList()
             }
@@ -85,7 +87,8 @@ suspend inline fun <A, B> Iterable<A>.parallelCatchingMapNotNull(crossinline f: 
         async {
             try {
                 f(it)
-            } catch (e: Throwable) {
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 Log.e("Coroutines", "An error occurred in parallelCatchingMapNotNull", e)
                 null
             }
@@ -110,7 +113,8 @@ inline fun <A, B> Iterable<A>.parallelCatchingFlatMapBlocking(crossinline f: sus
 suspend inline fun <A, B> Iterable<A>.catchingFlatMap(crossinline f: suspend (A) -> Iterable<B>): List<B> = flatMap {
     try {
         f(it)
-    } catch (e: Throwable) {
+    } catch (e: Exception) {
+        if (e is CancellationException) throw e
         Log.e("Collections", "An error occurred in catchingFlatMap", e)
         emptyList()
     }
@@ -125,7 +129,8 @@ suspend inline fun <A, B> Iterable<A>.catchingFlatMap(crossinline f: suspend (A)
 inline fun <A, B> Iterable<A>.flatMapCatching(crossinline f: (A) -> Iterable<B>): List<B> = flatMap {
     try {
         f(it)
-    } catch (e: Throwable) {
+    } catch (e: Exception) {
+        if (e is CancellationException) throw e
         Log.e("Collections", "An error occurred in flatMapCatching", e)
         emptyList()
     }

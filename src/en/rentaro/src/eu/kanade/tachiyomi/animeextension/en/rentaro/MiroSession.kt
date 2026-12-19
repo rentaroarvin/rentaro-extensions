@@ -14,6 +14,8 @@ import android.webkit.WebViewClient
 import keiyoushi.utils.applicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
@@ -63,6 +65,7 @@ internal object MiroSession {
     private const val BRIDGE = "__miro_session__"
     private const val VIEW_WIDTH = 1440
     private const val VIEW_HEIGHT = 900
+    private val sessionLock = Mutex()
 
     private const val DESKTOP_PROFILE =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) " +
@@ -553,67 +556,71 @@ internal object MiroSession {
      * same origin it would get from `movir.lol`.
      */
     @SuppressLint("SetJavaScriptEnabled")
-    suspend fun collect(site: Site, pageUrl: String, referer: String): Snapshot? = withContext(Dispatchers.Main) {
-        val handler = Handler(Looper.getMainLooper())
-        var view: WebView? = null
-        try {
-            suspendCancellableCoroutine { continuation ->
-                var settled = false
-                fun finish(payload: String?) {
-                    if (settled) return
-                    settled = true
-                    handler.removeCallbacksAndMessages(null)
-                    val snapshot = payload?.let { parseSnapshot(site, it) }
-                    if (continuation.isActive) continuation.resume(snapshot)
-                }
-
-                val webView = WebView(applicationContext)
-                view = webView
-                webView.settings.apply {
-                    javaScriptEnabled = true
-                    domStorageEnabled = true
-                    databaseEnabled = true
-                    allowFileAccess = true
-                    javaScriptCanOpenWindowsAutomatically = true
-                    mediaPlaybackRequiresUserGesture = false
-                    userAgentString = DESKTOP_PROFILE
-                    cacheMode = WebSettings.LOAD_DEFAULT
-                }
-                webView.setBackgroundColor(Color.BLACK)
-                webView.measure(
-                    MeasureSpec.makeMeasureSpec(VIEW_WIDTH, MeasureSpec.EXACTLY),
-                    MeasureSpec.makeMeasureSpec(VIEW_HEIGHT, MeasureSpec.EXACTLY),
-                )
-                webView.layout(0, 0, VIEW_WIDTH, VIEW_HEIGHT)
-                CookieManager.getInstance().setAcceptCookie(true)
-                webView.addJavascriptInterface(Bridge { payload -> handler.post { finish(payload) } }, BRIDGE)
-                webView.webViewClient = object : WebViewClient() {
-                    override fun onPageStarted(v: WebView, url: String, favicon: Bitmap?) {
-                        v.evaluateJavascript(BROWSER_PATCH, null)
-                        v.evaluateJavascript(SILENT_PATCH, null)
-                        super.onPageStarted(v, url, favicon)
+    suspend fun collect(site: Site, pageUrl: String, referer: String): Snapshot? = sessionLock.withLock {
+        withContext(Dispatchers.Main) {
+            val handler = Handler(Looper.getMainLooper())
+            var view: WebView? = null
+            try {
+                suspendCancellableCoroutine { continuation ->
+                    var settled = false
+                    fun finish(payload: String?) {
+                        if (settled) return
+                        settled = true
+                        handler.removeCallbacksAndMessages(null)
+                        val snapshot = payload?.let { parseSnapshot(site, it) }
+                        if (continuation.isActive) continuation.resume(snapshot)
                     }
 
-                    override fun onPageFinished(v: WebView, url: String) {
-                        v.evaluateJavascript(BROWSER_PATCH, null)
-                        v.evaluateJavascript(SILENT_PATCH, null)
-                        v.evaluateJavascript(scriptFor(site), null)
-                        super.onPageFinished(v, url)
+                    val webView = WebView(applicationContext)
+                    view = webView
+                    webView.settings.apply {
+                        javaScriptEnabled = true
+                        domStorageEnabled = true
+                        databaseEnabled = true
+                        allowFileAccess = true
+                        javaScriptCanOpenWindowsAutomatically = true
+                        mediaPlaybackRequiresUserGesture = false
+                        userAgentString = DESKTOP_PROFILE
+                        cacheMode = WebSettings.LOAD_DEFAULT
                     }
-                }
+                    webView.setBackgroundColor(Color.BLACK)
+                    webView.measure(
+                        MeasureSpec.makeMeasureSpec(VIEW_WIDTH, MeasureSpec.EXACTLY),
+                        MeasureSpec.makeMeasureSpec(VIEW_HEIGHT, MeasureSpec.EXACTLY),
+                    )
+                    webView.layout(0, 0, VIEW_WIDTH, VIEW_HEIGHT)
+                    val cookieManager = CookieManager.getInstance()
+                    cookieManager.setAcceptCookie(true)
+                    cookieManager.setAcceptThirdPartyCookies(webView, true)
+                    webView.addJavascriptInterface(Bridge { payload -> handler.post { finish(payload) } }, BRIDGE)
+                    webView.webViewClient = object : WebViewClient() {
+                        override fun onPageStarted(v: WebView, url: String, favicon: Bitmap?) {
+                            v.evaluateJavascript(BROWSER_PATCH, null)
+                            v.evaluateJavascript(SILENT_PATCH, null)
+                            super.onPageStarted(v, url, favicon)
+                        }
 
-                continuation.invokeOnCancellation { handler.post { finish(null) } }
-                handler.postDelayed({ finish(null) }, site.timeoutMs)
-                webView.loadUrl(
-                    pageUrl,
-                    mapOf("Referer" to referer, "User-Agent" to DESKTOP_PROFILE),
-                )
-            }
-        } finally {
-            handler.removeCallbacksAndMessages(null)
-            view?.apply {
-                stopLoading()
-                destroy()
+                        override fun onPageFinished(v: WebView, url: String) {
+                            v.evaluateJavascript(BROWSER_PATCH, null)
+                            v.evaluateJavascript(SILENT_PATCH, null)
+                            v.evaluateJavascript(scriptFor(site), null)
+                            super.onPageFinished(v, url)
+                        }
+                    }
+
+                    continuation.invokeOnCancellation { handler.post { finish(null) } }
+                    handler.postDelayed({ finish(null) }, site.timeoutMs)
+                    webView.loadUrl(
+                        pageUrl,
+                        mapOf("Referer" to referer, "User-Agent" to DESKTOP_PROFILE),
+                    )
+                }
+            } finally {
+                handler.removeCallbacksAndMessages(null)
+                view?.apply {
+                    stopLoading()
+                    destroy()
+                }
             }
         }
     }

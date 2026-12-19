@@ -16,6 +16,8 @@ import keiyoushi.utils.parallelCatchingFlatMap
 import keiyoushi.utils.parallelCatchingMapNotNull
 import keiyoushi.utils.parallelMapNotNull
 import keiyoushi.utils.parseAs
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -49,6 +51,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okio.ByteString.Companion.decodeBase64
 import org.jsoup.Jsoup
+import org.jsoup.nodes.Element
 import java.io.File
 import java.io.IOException
 import java.net.URLDecoder
@@ -71,9 +74,9 @@ class RentaroExtractor(
 ) {
 
     private val playlistUtils by lazy { PlaylistUtils(client, headers) }
-    private val sora by lazy { OneTouchTv(client, headers) }
+    private val sora by lazy { OneTouchTv(client, headers, challengeClient = challengeClient) }
     private val aki by lazy { HollyMovieHd(client, headers, challengeClient) }
-    private val vidFast by lazy { VidFastClient(client, headers) }
+    private val vidFast by lazy { VidFastClient(client, headers, challengeClient) }
     private val gaia by lazy { Vumeto(client, headers, challengeClient) }
     private val miro by lazy { Movir(client, headers) }
 
@@ -218,10 +221,8 @@ class RentaroExtractor(
         var published = false
 
         suspend fun publish(batch: List<Video>) {
+            if (batch.isEmpty()) return
             lock.withLock {
-                // An empty batch from the last outstanding backend still has to
-                // produce an emission when no other backend found anything.
-                if (batch.isEmpty() && published) return
                 found += batch
                 published = true
                 send(orderVideos(found, qualityPref))
@@ -278,7 +279,8 @@ class RentaroExtractor(
                             enabledCineJoyServers,
                             subLimit,
                         )
-                    } catch (_: IOException) {
+                    } catch (e: IOException) {
+                        if (e.isCloudflareChallengeError()) throw e
                         emptyList()
                     }
                 }
@@ -310,7 +312,8 @@ class RentaroExtractor(
                             isMovie,
                             subLimit,
                         )
-                    } catch (_: IOException) {
+                    } catch (e: IOException) {
+                        if (e.isCloudflareChallengeError()) throw e
                         emptyList()
                     }
                 }
@@ -342,7 +345,8 @@ class RentaroExtractor(
                 } else {
                     try {
                         kissVideos(title, year, seasonId, episodeId, isMovie, subLimit)
-                    } catch (_: IOException) {
+                    } catch (e: IOException) {
+                        if (e.isCloudflareChallengeError()) throw e
                         emptyList()
                     }
                 }
@@ -354,7 +358,8 @@ class RentaroExtractor(
                 } else {
                     try {
                         kotoVideos(tmdbId, title, year, seasonId, episodeId, isMovie, subLimit)
-                    } catch (_: IOException) {
+                    } catch (e: IOException) {
+                        if (e.isCloudflareChallengeError()) throw e
                         emptyList()
                     }
                 }
@@ -379,7 +384,8 @@ class RentaroExtractor(
                 } else {
                     try {
                         fluxVideos(tmdbId, title, year, seasonId, episodeId, isMovie, subLimit)
-                    } catch (_: IOException) {
+                    } catch (e: IOException) {
+                        if (e.isCloudflareChallengeError()) throw e
                         emptyList()
                     }
                 }
@@ -399,7 +405,8 @@ class RentaroExtractor(
                             isMovie,
                             subLimit,
                         )
-                    } catch (_: IOException) {
+                    } catch (e: IOException) {
+                        if (e.isCloudflareChallengeError()) throw e
                         emptyList()
                     }
                 }
@@ -498,6 +505,8 @@ class RentaroExtractor(
                 }
             }
             .joinAll()
+
+        if (!published) send(emptyList())
     }
 
     /**
@@ -573,6 +582,7 @@ class RentaroExtractor(
      */
     private fun orderVideos(videos: List<Video>, qualityPref: String): List<Video> {
         val serverRank = SERVER_ORDER_HINT.withIndex().associate { (index, name) -> name to index }
+        val preferredHeight = extractQualityValue(qualityPref).takeIf { it > 0 }
 
         return videos
             .groupBy { videoServerName(it.videoTitle) }
@@ -585,9 +595,14 @@ class RentaroExtractor(
             }
             .flatMap { (_, group) ->
                 group.sortedWith(
-                    compareByDescending<Video> {
-                        it.videoTitle.contains(qualityPref, ignoreCase = true) ||
-                            (qualityPref == "2160" && it.videoTitle.contains("4k", ignoreCase = true))
+                    compareByDescending<Video> { video ->
+                        val height = extractQualityValue(video.videoTitle)
+                        if (preferredHeight != null) {
+                            height == preferredHeight
+                        } else {
+                            video.videoTitle.substringAfter(" · ", video.videoTitle)
+                                .contains(qualityPref, ignoreCase = true)
+                        }
                     }.thenByDescending {
                         extractQualityValue(it.videoTitle)
                     },
@@ -631,9 +646,9 @@ class RentaroExtractor(
         val apiHeaders = headers.newBuilder()
             .set("Referer", "$VIDLINK_ORIGIN/")
             .set("Origin", VIDLINK_ORIGIN)
-            // Without this the API answers with progressive HEVC MP4s whose CDN
-            // rejects direct requests. With it, the same call returns a DASH
-            // manifest plus the signed cookie needed to fetch it.
+            // Matches the player's playback environment hint: steers the API toward
+            // playable DASH/HLS responses (with signed cookies when required) and
+            // guards against unusable progressive redirects such as fzmovies.cms.
             .set("X-Playback-Environment", VIDLINK_PLAYBACK_ENV)
             .build()
 
@@ -649,8 +664,12 @@ class RentaroExtractor(
 
         val subtitles = stream.captions
             .mapNotNull { caption ->
-                val subUrl = caption.url ?: return@mapNotNull null
-                Track(subUrl, caption.language ?: "Unknown")
+                val subUrl = caption.url?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                Track(subUrl, caption.language?.takeIf { it.isNotBlank() } ?: "Unknown")
+            }
+            .distinctBy { it.url }
+            .sortedByDescending {
+                it.lang.startsWith("English", ignoreCase = true) || it.lang.equals("en", ignoreCase = true)
             }
             .take(subLimit.coerceAtLeast(0))
 
@@ -670,17 +689,15 @@ class RentaroExtractor(
                 playlist.endsWith(".mpd", ignoreCase = true)
 
             // PlaylistUtils parses HLS only; a DASH manifest is handed to the
-            // player whole, which resolves its own representations.
+            // player whole, which resolves its own representations. Leave the
+            // height unset so [withResolutions] reads the MPD itself: the API's
+            // `playbackMetadata.resolutions` advertises 1080p for 480p-only TV,
+            // anime and K-Drama manifests.
             if (isDash) {
-                val label = meta?.resolutions
-                    ?.mapNotNull(String::toIntOrNull)
-                    ?.maxOrNull()
-                    ?.let { "${it}p" }
-                    ?: "Auto"
                 return listOf(
                     Video(
                         videoUrl = playlist,
-                        videoTitle = vidLinkLabel(label, playlist, subtitles.size, meta?.codecName),
+                        videoTitle = vidLinkLabel("Auto", playlist, subtitles.size, meta?.codecName),
                         headers = streamHeaders,
                         subtitleTracks = subtitles,
                     ),
@@ -719,7 +736,10 @@ class RentaroExtractor(
             .mapNotNull { (label, entry) ->
                 val videoUrl = entry.url?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
                 val quality = if (label.all(Char::isDigit)) "${label}p" else label
-                val entryHeaders = if (videoUrl.contains(VIDLINK_CDN_HOST, ignoreCase = true)) {
+                val host = videoUrl.toHttpUrlOrNull()?.host
+                val isFilmboom = host != null &&
+                    (host.equals(VIDLINK_CDN_HOST, ignoreCase = true) || host.endsWith(".$VIDLINK_CDN_HOST", ignoreCase = true))
+                val entryHeaders = if (isFilmboom) {
                     headers.newBuilder()
                         .set("Referer", "$VIDLINK_CDN_ORIGIN/")
                         .set("Origin", VIDLINK_CDN_ORIGIN)
@@ -751,6 +771,7 @@ class RentaroExtractor(
         val parts = mutableListOf(VIDLINK_NAME, quality)
         val lower = url.lowercase()
         when {
+            ".mpd" in lower -> parts += "DASH"
             ".m3u8" in lower -> parts += "HLS"
             ".mp4" in lower -> parts += "MP4"
             ".mkv" in lower -> parts += "MKV"
@@ -802,20 +823,31 @@ class RentaroExtractor(
             subLimit = subLimit,
         )
 
-        return CINEJOY_SERVERS.filter { it in enabledServers }.parallelCatchingFlatMap { server ->
-            cineJoyVideosForServer(
-                server,
-                title,
-                year,
-                imdbId,
-                tmdbId,
-                seasonId,
-                episodeId,
-                isMovie,
-                subtitles,
-                subLimit,
-            )
+        val challenge = AtomicReference<Throwable?>(null)
+        val videos = CINEJOY_SERVERS.filter { it in enabledServers }.parallelCatchingFlatMap { server ->
+            try {
+                cineJoyVideosForServer(
+                    server,
+                    title,
+                    year,
+                    imdbId,
+                    tmdbId,
+                    seasonId,
+                    episodeId,
+                    isMovie,
+                    subtitles,
+                    subLimit,
+                )
+            } catch (e: IOException) {
+                if (e.isCloudflareChallengeError()) challenge.compareAndSet(null, e)
+                throw e
+            } catch (e: ProviderVerificationRequired) {
+                challenge.compareAndSet(null, e)
+                throw e
+            }
         }
+        if (videos.isEmpty()) challenge.get()?.let { throw it }
+        return videos
     }
 
     private suspend fun cineJoyVideosForServer(
@@ -853,21 +885,25 @@ class RentaroExtractor(
         // The captured browser request sends the binary body as text/plain and carries no
         // Origin or Referer. The API rejects the retired shegu.st key/domain with 404.
         val siteHeaders = headers
-        val encrypted = client.newCall(
-            POST(
-                CINEJOY_UPSTREAM_URL,
-                siteHeaders,
-                sealed.body.toRequestBody(CINEJOY_REQUEST_MEDIA_TYPE),
-            ),
-        )
-            .awaitSuccess()
-            .body
-            .bytes()
+        val encrypted = try {
+            protectedResponse(
+                POST(
+                    CINEJOY_UPSTREAM_URL,
+                    siteHeaders,
+                    sealed.body.toRequestBody(CINEJOY_REQUEST_MEDIA_TYPE),
+                ),
+                CINEJOY_NAME,
+            ).use { it.body.bytes() }
+        } catch (e: HttpException) {
+            if (e.code == 404) return emptyList()
+            throw e
+        }
         if (encrypted.isEmpty()) return emptyList()
 
-        // Null means the reply failed authentication, which a truncated body or
-        // a key mismatch would both cause.
-        val plaintext = sealed.open(encrypted) ?: return emptyList()
+        // Null means the reply failed authentication (truncated body or rotated server key),
+        // distinct from a clean "no stream" reply.
+        val plaintext = sealed.open(encrypted)
+            ?: throw IOException("$CINEJOY_NAME/$server decryption failed")
         val dec = plaintext.parseAs<CineJoyDecResultDto>()
 
         // A server with no match for the title reports it by omitting `stream`
@@ -880,7 +916,7 @@ class RentaroExtractor(
         }
     }
 
-    private fun cineJoyVideosForStream(
+    private suspend fun cineJoyVideosForStream(
         server: String,
         stream: CineJoyStreamDto,
         externalSubtitles: List<Track>,
@@ -927,6 +963,13 @@ class RentaroExtractor(
                 )
             }.getOrDefault(emptyList())
 
+            // Non-.m3u8 masters (e.g. Lisbon's .txt playlists) can return HTTP 200 while every
+            // variant 404s; height-labeled rows skip [withResolutions], so check one variant first.
+            val masterPath = playlist.substringBefore('?').substringBefore('#')
+            if (expanded.isNotEmpty() && !masterPath.endsWith(".m3u8", ignoreCase = true)) {
+                if (!cineJoyVariantPlayable(expanded.first().videoUrl, streamHeaders)) return emptyList()
+            }
+
             // Players that pick a parser from the URL rather than the response
             // get it wrong on two of these servers, because neither variant URL
             // looks like HLS: Nebula's end ".jpg" and are served as image/jpeg,
@@ -955,7 +998,7 @@ class RentaroExtractor(
             }.ifEmpty {
                 listOf(
                     Video(
-                        videoUrl = playlist,
+                        videoUrl = hlsHintedUrl(playlist) ?: playlist,
                         videoTitle = cineJoyLabel(server, stream.id, "Auto", playlist, subtitles.size),
                         headers = streamHeaders,
                         subtitleTracks = subtitles,
@@ -977,6 +1020,16 @@ class RentaroExtractor(
                 subtitleTracks = subtitles,
             )
         }
+    }
+
+    private suspend fun cineJoyVariantPlayable(variantUrl: String, streamHeaders: Headers): Boolean = try {
+        mediaProbeClient.newCall(GET(variantUrl, streamHeaders)).await().use { response ->
+            if (!response.isSuccessful) return@use false
+            val head = response.peekBody(HLS_HEAD_BYTES).string().trimStart('\uFEFF', ' ', '\r', '\n', '\t')
+            head.startsWith("#EXTM3U")
+        }
+    } catch (_: IOException) {
+        true
     }
 
     /**
@@ -1095,6 +1148,7 @@ class RentaroExtractor(
         // "1080p" and never carries an extension.
         val lower = url.lowercase()
         when {
+            ".mpd" in lower -> parts += "DASH"
             ".m3u8" in lower -> parts += "HLS"
             ".mp4" in lower -> parts += "MP4"
             ".mkv" in lower -> parts += "MKV"
@@ -1250,7 +1304,7 @@ class RentaroExtractor(
         }.ifEmpty {
             listOf(
                 Video(
-                    videoUrl = playlist,
+                    videoUrl = hlsHintedUrl(playlist) ?: playlist,
                     videoTitle = cineFlixLabel("Auto", playlist, subtitles.size),
                     headers = streamHeaders,
                     subtitleTracks = subtitles,
@@ -1288,23 +1342,20 @@ class RentaroExtractor(
         val normalisedTitle = normaliseTitle(title)
         val wantedYear = year.take(4).toIntOrNull()
 
+        // Require an exact normalised title match; year only breaks ties among
+        // matching titles so an unrelated same-year entry is never accepted.
         return candidates
+            .filter { normaliseTitle(it.title ?: "") == normalisedTitle && it.slug != null }
             .maxByOrNull { candidate ->
-                var score = 0
-                if (normaliseTitle(candidate.title ?: "") == normalisedTitle) score += 2
-                if (wantedYear != null && candidate.year == wantedYear) score += 1
-                score
-            }
-            ?.takeIf { candidate ->
-                // Require corroboration: an exact title, or the right year.
-                normaliseTitle(candidate.title ?: "") == normalisedTitle ||
-                    (wantedYear != null && candidate.year == wantedYear)
+                if (wantedYear != null && candidate.year == wantedYear) 1 else 0
             }
             ?.slug
     }
 
-    /** Lowercases and drops punctuation so titles compare on words alone. */
-    private fun normaliseTitle(value: String): String = value.lowercase().filter { it.isLetterOrDigit() || it == ' ' }.trim()
+    /** Lowercases and replaces punctuation runs with spaces so titles compare on words alone. */
+    private fun normaliseTitle(value: String): String = value.lowercase()
+        .replace(CINEFLIX_NON_ALNUM_REGEX, " ")
+        .trim()
 
     private fun cineFlixLabel(quality: String, url: String, subCount: Int): String {
         val parts = mutableListOf(CINEFLIX_NAME, quality)
@@ -1331,9 +1382,12 @@ class RentaroExtractor(
             .build()
 
     /** Returns live session keys, bootstrapping once and sharing them across concurrent calls. */
-    private suspend fun screenscapeAuth(forceRefresh: Boolean = false): ScreenscapeAuth? = screenscapeAuthLock.withLock {
+    private suspend fun screenscapeAuth(failedToken: String? = null): ScreenscapeAuth? = screenscapeAuthLock.withLock {
         screenscapeAuth
-            ?.takeIf { !forceRefresh && System.currentTimeMillis() < it.expiresAt }
+            ?.takeIf {
+                System.currentTimeMillis() < it.expiresAt &&
+                    (failedToken == null || it.apiToken != failedToken)
+            }
             ?.let { return@withLock it }
 
         val handshake = ScreenscapeCipher.generateHandshakeKeyPair()
@@ -1435,9 +1489,9 @@ class RentaroExtractor(
         tmdbId: String,
         season: Int?,
         episode: Int?,
-        retried: Boolean = false,
+        failedToken: String? = null,
     ): List<ScreenscapeStreamDto> {
-        val auth = screenscapeAuth(forceRefresh = retried) ?: return emptyList()
+        val auth = screenscapeAuth(failedToken = failedToken) ?: return emptyList()
         val path = "/api/${ScreenscapeCipher.routeId(auth.responseKey)}/" +
             ScreenscapeCipher.serverId(server.key, auth.responseKey)
         val query = buildList {
@@ -1453,9 +1507,9 @@ class RentaroExtractor(
 
         val response = protectedResponse(GET(url, requestHeaders, SCREENSCAPE_NO_CACHE), SCREENSCAPE_NAME, allowUnauthorized = true)
         // The token is renewed a little early, but a server restart still invalidates it.
-        if (response.code == 401 && !retried) {
+        if (response.code == 401 && failedToken == null) {
             response.close()
-            return screenscapeServer(server, tmdbId, season, episode, retried = true)
+            return screenscapeServer(server, tmdbId, season, episode, failedToken = auth.apiToken)
         }
         if (!response.isSuccessful) {
             response.close()
@@ -1485,7 +1539,7 @@ class RentaroExtractor(
             }
         }.build()
 
-        val lower = url.lowercase().substringBefore('?')
+        val lower = url.lowercase().substringBefore('?').substringBefore('#')
         val type = stream.type?.lowercase()
         val isHls = type == "hls" || lower.endsWith(".m3u8") ||
             (type == "auto" && !lower.endsWith(".mp4") && !lower.endsWith(".mkv"))
@@ -1494,7 +1548,8 @@ class RentaroExtractor(
             isDash -> "DASH"
             isHls -> "HLS"
             lower.endsWith(".mkv") || type == "mkv" -> "MKV"
-            else -> "MP4"
+            lower.endsWith(".mp4") || type == "mp4" -> "MP4"
+            else -> null
         }
         val playable = if (isHls) hlsHintedUrl(url) ?: url else url
 
@@ -1590,14 +1645,17 @@ class RentaroExtractor(
 
         return coroutineScope {
             val subtitles = async { runCatching { kissSubtitles(id, subLimit) }.getOrDefault(emptyList()) }
-            val stream = client.newCall(
+            val stream = protectedResponse(
                 GET(
                     "$KISS_API_BASE/DramaList/Episode/$id.png?err=false&ts=&time=&kkey=${KissCipher.videoKey(id)}",
                     kissApiHeaders,
                 ),
-            ).awaitSuccess().parseAs<KissVideoDto>()
+                KISS_NAME,
+            ).parseAs<KissVideoDto>()
 
-            val url = stream.video?.takeIf { it.startsWith("http") }
+            // Type 2 is an embed/iframe URL rather than a direct MP4 (0) or HLS (1) stream.
+            val allowedType = stream.type == null || stream.type == 0 || stream.type == 1
+            val url = stream.video?.takeIf { it.startsWith("http") && allowedType }
             val dataSaver = stream.dataSaver?.takeIf { it.startsWith("http") && it != url }
             if (url == null && dataSaver == null) {
                 subtitles.cancel()
@@ -1632,8 +1690,7 @@ class RentaroExtractor(
         val wanted = kissNormalise(title)
         val wantedYear = year.take(4).toIntOrNull()
 
-        val matches = client.newCall(GET(url.toString(), kissApiHeaders))
-            .awaitSuccess()
+        val matches = protectedResponse(GET(url.toString(), kissApiHeaders), KISS_NAME)
             .parseAs<List<KissSearchItemDto>>()
             .mapNotNull(::kissCandidate)
             .filter { wanted in it.names }
@@ -1645,11 +1702,19 @@ class RentaroExtractor(
             .sortedByDescending { it.year == wantedYear }
 
         for (candidate in matches) {
-            val drama = client.newCall(GET("$KISS_API_BASE/DramaList/Drama/${candidate.id}?isq=false", kissApiHeaders))
-                .awaitSuccess()
-                .parseAs<KissDramaDto>()
-            // "Hollywood" and "Anime" hold films and series alike; a film is their one-episode entry.
-            val isFilm = drama.type == "Movie" || (candidate.episodesCount == 1 && drama.type != "TVSeries")
+            val body = protectedResponse(
+                GET("$KISS_API_BASE/DramaList/Drama/${candidate.id}?isq=false", kissApiHeaders),
+                KISS_NAME,
+            ).bodyString()
+            val drama = body.parseAs<KissDramaDto>()
+            val status = (runCatching { nexusJson.parseToJsonElement(body) }.getOrNull() as? JsonObject)
+                ?.get("status")
+                ?.let { (it as? JsonPrimitive)?.contentOrNull }
+            val isOngoingSeries = status.equals("Ongoing", ignoreCase = true) ||
+                status.equals("Upcoming", ignoreCase = true)
+            // "Hollywood" and "Anime" hold films and series alike; a film is their completed one-episode entry.
+            val isFilm = drama.type == "Movie" ||
+                (candidate.episodesCount == 1 && drama.type != "TVSeries" && !isOngoingSeries)
             if (isFilm == isMovie) return drama
         }
         return null
@@ -1675,16 +1740,20 @@ class RentaroExtractor(
         val title = item.title?.takeIf { it.isNotBlank() } ?: return null
         var season = KISS_SEASON_REGEX.find(title)?.groupValues?.get(1)?.toIntOrNull()
 
-        val names = title.split(KISS_NAME_SEPARATOR_REGEX).mapNotNull { name ->
-            var base = name.replace(KISS_YEAR_REGEX, " ")
+        fun normalisePart(raw: String): String? {
+            var base = raw.replace(KISS_YEAR_REGEX, " ")
                 .replace(KISS_SEASON_TAIL_REGEX, " ")
                 .replace(KISS_COMBINED_SEASONS_REGEX, " ")
             KISS_TRAILING_SEASON_REGEX.find(base)?.let { match ->
                 if (season == null) season = match.groupValues[1].toIntOrNull()
                 base = base.substring(0, match.range.first)
             }
-            kissNormalise(base).takeIf { it.isNotEmpty() }
+            return kissNormalise(base).takeIf { it.isNotEmpty() }
         }
+
+        val names = (listOf(title) + title.split(KISS_NAME_SEPARATOR_REGEX))
+            .mapNotNull(::normalisePart)
+            .distinct()
 
         return KissCandidate(
             id = id,
@@ -1855,10 +1924,27 @@ class RentaroExtractor(
         val number = episodeId.toIntOrNull() ?: return emptyList()
         val ids = kotoEpisodeIds(tmdbId, title, year, isMovie, seasonId.toIntOrNull() ?: 1, number)
             ?: return emptyList()
-        return kotoServers(ids)
-            .groupBy { it.audio }
-            .toList()
-            .parallelCatchingFlatMap { (audio, servers) -> kotoAudioVideos(audio, servers, subLimit) }
+        return coroutineScope {
+            val subtitleCache = ConcurrentHashMap<String, Deferred<Track>>()
+            val cacheScope = this
+            val challenge = AtomicReference<Throwable?>(null)
+            val videos = kotoServers(ids)
+                .groupBy { it.audio }
+                .toList()
+                .parallelCatchingFlatMap { (audio, servers) ->
+                    try {
+                        kotoAudioVideos(audio, servers, subLimit, cacheScope, subtitleCache)
+                    } catch (e: IOException) {
+                        if (e.isCloudflareChallengeError()) challenge.compareAndSet(null, e)
+                        throw e
+                    } catch (e: ProviderVerificationRequired) {
+                        challenge.compareAndSet(null, e)
+                        throw e
+                    }
+                }
+            if (videos.isEmpty()) challenge.get()?.let { throw it }
+            videos
+        }
     }
 
     /** One server button of an episode, by audio. */
@@ -1869,7 +1955,7 @@ class RentaroExtractor(
         val url = "$kotoOrigin/ajax/server/list".toHttpUrl().newBuilder()
             .addEncodedQueryParameter("servers", episodeIds)
             .build()
-        val html = client.newCall(GET(url.toString(), kotoAjaxHeaders)).awaitSuccess()
+        val html = protectedResponse(GET(url.toString(), kotoAjaxHeaders), KOTO_NAME)
             .parseAs<KotoHtmlDto>().result ?: return emptyList()
         return Jsoup.parseBodyFragment(html).select(".type[data-type]").flatMap { block ->
             val audio = kotoAudio(block.attr("data-type"))
@@ -1893,24 +1979,67 @@ class RentaroExtractor(
      * file, so its page is read once per player path, and two servers that resolve to the same
      * master playlist are listed once, under the first one's name.
      */
-    private suspend fun kotoAudioVideos(audio: String, servers: List<KotoServer>, subLimit: Int): List<Video> {
+    private suspend fun kotoAudioVideos(
+        audio: String,
+        servers: List<KotoServer>,
+        subLimit: Int,
+        cacheScope: CoroutineScope,
+        subtitleCache: ConcurrentHashMap<String, Deferred<Track>>,
+    ): List<Video> {
+        val challenge = AtomicReference<Throwable?>(null)
         val embeds = servers.parallelCatchingMapNotNull { server ->
-            val embed = client.newCall(
-                GET("$kotoOrigin/ajax/server?get=${server.linkId}", kotoAjaxHeaders),
-            ).awaitSuccess().parseAs<KotoServerDto>().result?.url?.toHttpUrlOrNull()
-            embed?.takeIf { it.queryParameter("s") !in KOTO_SKIPPED_CDNS }?.let { server to it }
+            try {
+                val embed = protectedResponse(
+                    GET("$kotoOrigin/ajax/server?get=${server.linkId}", kotoAjaxHeaders),
+                    KOTO_NAME,
+                ).parseAs<KotoServerDto>().result?.url?.toHttpUrlOrNull()
+                embed?.takeIf { it.queryParameter("s") !in KOTO_SKIPPED_CDNS }?.let { server to it }
+            } catch (e: IOException) {
+                if (e.isCloudflareChallengeError()) challenge.compareAndSet(null, e)
+                throw e
+            } catch (e: ProviderVerificationRequired) {
+                challenge.compareAndSet(null, e)
+                throw e
+            }
         }
 
         val fileIds = embeds.map { (_, embed) -> megaPlayPage(embed) }.distinct()
-            .parallelCatchingMapNotNull { page -> megaPlayFileId(page)?.let { page to it } }
+            .parallelCatchingMapNotNull { page ->
+                try {
+                    megaPlayFileId(page)?.let { page to it }
+                } catch (e: IOException) {
+                    if (e.isCloudflareChallengeError()) challenge.compareAndSet(null, e)
+                    throw e
+                } catch (e: ProviderVerificationRequired) {
+                    challenge.compareAndSet(null, e)
+                    throw e
+                }
+            }
             .toMap()
 
         val streams = embeds.parallelCatchingMapNotNull { (server, embed) ->
             val fileId = fileIds[megaPlayPage(embed)] ?: return@parallelCatchingMapNotNull null
-            megaPlayStream(embed, fileId)?.let { server to it }
+            try {
+                megaPlayStream(embed, fileId)?.let { server to it }
+            } catch (e: IOException) {
+                if (e.isCloudflareChallengeError()) challenge.compareAndSet(null, e)
+                throw e
+            } catch (e: ProviderVerificationRequired) {
+                challenge.compareAndSet(null, e)
+                throw e
+            }
         }.distinctBy { (_, stream) -> stream.master }
 
+        if (streams.isEmpty()) challenge.get()?.let { throw it }
+
         return streams.parallelCatchingFlatMap { (server, stream) ->
+            // The CDN answers 403 without the player's Referer, and it must be the bare origin:
+            // a Referer naming the embed page is refused too.
+            val origin = "${stream.embed.scheme}://${stream.embed.host}"
+            val streamHeaders = headers.newBuilder()
+                .set("Referer", "$origin/")
+                .set("Origin", origin)
+                .build()
             val subtitles = if (subLimit <= 0) {
                 emptyList()
             } else {
@@ -1919,15 +2048,15 @@ class RentaroExtractor(
                     .filter { it.file?.startsWith("http") == true }
                     .sortedByDescending { it.default }
                     .take(subLimit)
-                    .map { Track(it.file!!, it.label?.takeIf { label -> label.isNotBlank() } ?: "Unknown") }
+                    .map { track ->
+                        val url = track.file!!
+                        val label = track.label?.takeIf { it.isNotBlank() } ?: "Unknown"
+                        subtitleCache.computeIfAbsent(url) {
+                            cacheScope.async { kotoSubtitleTrack(url, label, streamHeaders) }
+                        }
+                    }
+                    .map { it.await() }
             }
-            // The CDN answers 403 without the player's Referer, and it must be the bare origin:
-            // a Referer naming the embed page is refused too.
-            val origin = "${stream.embed.scheme}://${stream.embed.host}"
-            val streamHeaders = headers.newBuilder()
-                .set("Referer", "$origin/")
-                .set("Origin", origin)
-                .build()
             playlistUtils.extractFromHls(
                 playlistUrl = stream.master,
                 videoNameGen = { variant ->
@@ -1941,13 +2070,51 @@ class RentaroExtractor(
         }
     }
 
+    /**
+     * Fetches a Koto subtitle with bare-origin headers and caches it locally so players that do
+     * not forward [Video.headers] to external tracks avoid 403s. Falls back to the raw URL on error.
+     */
+    private suspend fun kotoSubtitleTrack(url: String, label: String, streamHeaders: Headers): Track {
+        val dir = File(System.getProperty("java.io.tmpdir") ?: ".")
+        val cutoff = System.currentTimeMillis() - KOTO_SUBTITLE_TTL_MS
+        val hash = url.hashCode().toUInt()
+        listOf("vtt", "srt").forEach { ext ->
+            val cached = File(dir, "$KOTO_SUBTITLE_PREFIX$hash.$ext")
+            if (cached.exists() && cached.lastModified() >= cutoff && cached.length() > 0L) {
+                return Track(Uri.fromFile(cached).toString(), label)
+            }
+        }
+        val content = try {
+            client.newCall(GET(url, streamHeaders)).await().use { response ->
+                if (!response.isSuccessful) return@use null
+                response.body.string()
+            }
+        } catch (_: IOException) {
+            return Track(url, label)
+        } ?: return Track(url, label)
+        val trimmed = content.trimStart('\uFEFF', ' ', '\r', '\n', '\t')
+        if (trimmed.isEmpty() ||
+            trimmed.startsWith("<!doctype html", true) ||
+            trimmed.startsWith("<html", true)
+        ) {
+            return Track(url, label)
+        }
+        val ext = if (trimmed.startsWith("WEBVTT")) "vtt" else "srt"
+        dir.listFiles { file -> file.name.startsWith(KOTO_SUBTITLE_PREFIX) && file.lastModified() < cutoff }
+            ?.forEach { it.delete() }
+        val file = File(dir, "$KOTO_SUBTITLE_PREFIX$hash.$ext").apply { writeText(content) }
+        return Track(Uri.fromFile(file).toString(), label)
+    }
+
     /** A MegaPlay player page without its CDN choice; `/videojs/` is only another skin. */
     private fun megaPlayPage(embed: HttpUrl): String = embed.newBuilder().query(null).build().toString().replace("/videojs/", "/")
 
     /** The file id the player page asks `/stream/getSources` for, which is not the one in its path. */
     private suspend fun megaPlayFileId(page: String): String? {
-        val html = client.newCall(GET(page, headers.newBuilder().set("Referer", "$kotoOrigin/").build()))
-            .awaitSuccess().bodyString()
+        val html = protectedResponse(
+            GET(page, headers.newBuilder().set("Referer", "$kotoOrigin/").build()),
+            KOTO_NAME,
+        ).bodyString()
         return Jsoup.parse(html).selectFirst("#megaplay-player[data-id]")?.attr("data-id")?.takeIf { it.isNotBlank() }
     }
 
@@ -1959,7 +2126,7 @@ class RentaroExtractor(
             .addQueryParameter("id", fileId)
             .apply { embed.queryParameter("s")?.let { addQueryParameter("s", it) } }
             .build()
-        val sources = client.newCall(
+        val sources = protectedResponse(
             GET(
                 url.toString(),
                 headers.newBuilder()
@@ -1968,7 +2135,8 @@ class RentaroExtractor(
                     .set("Referer", embed.toString())
                     .build(),
             ),
-        ).awaitSuccess().parseAs<MegaPlaySourcesDto>()
+            KOTO_NAME,
+        ).parseAs<MegaPlaySourcesDto>()
         val master = sources.enc?.let(MegaPlayCipher::decrypt)
             ?.let { runCatching { it.parseAs<MegaPlayFileDto>() }.getOrNull() }
             ?.file?.takeIf { it.startsWith("http") }
@@ -2126,7 +2294,7 @@ class RentaroExtractor(
         val url = "$kotoOrigin/filter".toHttpUrl().newBuilder()
             .addQueryParameter("keyword", keyword)
             .build()
-        val html = client.newCall(GET(url.toString(), headers)).awaitSuccess().use { response ->
+        val html = protectedResponse(GET(url.toString(), headers), KOTO_NAME).use { response ->
             val finalUrl = response.request.url
             if (finalUrl.scheme == "https" && finalUrl.host.isNotBlank()) {
                 kotoOrigin = "${finalUrl.scheme}://${finalUrl.host}"
@@ -2157,22 +2325,33 @@ class RentaroExtractor(
     private suspend fun kotoClosestInYear(entries: List<KotoEntry>, year: Int?): KotoEntry? {
         if (entries.isEmpty()) return null
         if (year == null) return entries.first()
-        return entries.parallelCatchingMapNotNull { entry ->
-            val released = entry.names.firstNotNullOfOrNull { kotoName(it).year } ?: kotoYear(entry.id)
-            released?.takeIf { abs(it - year) <= 1 }?.let { entry to abs(it - year) }
+        val challenge = AtomicReference<Throwable?>(null)
+        val match = entries.parallelCatchingMapNotNull { entry ->
+            try {
+                val released = entry.names.firstNotNullOfOrNull { kotoName(it).year } ?: kotoYear(entry.id)
+                released?.takeIf { abs(it - year) <= 1 }?.let { entry to abs(it - year) }
+            } catch (e: IOException) {
+                if (e.isCloudflareChallengeError()) challenge.compareAndSet(null, e)
+                throw e
+            } catch (e: ProviderVerificationRequired) {
+                challenge.compareAndSet(null, e)
+                throw e
+            }
         }.minByOrNull { (_, distance) -> distance }?.first
+        if (match == null) challenge.get()?.let { throw it }
+        return match
     }
 
     private suspend fun kotoYear(id: String): Int? {
-        val html = client.newCall(GET("$kotoOrigin/ajax/anime/tooltip/$id", kotoAjaxHeaders))
-            .awaitSuccess().bodyString()
+        val html = protectedResponse(GET("$kotoOrigin/ajax/anime/tooltip/$id", kotoAjaxHeaders), KOTO_NAME)
+            .bodyString()
         return KOTO_TOOLTIP_YEAR_REGEX.find(html)?.groupValues?.get(1)?.toIntOrNull()
     }
 
     /** An entry's episodes as (number, `data-ids`), in the site's order. */
     private suspend fun kotoEpisodeList(id: String): List<Pair<Double, String>> {
-        val html = client.newCall(GET("$kotoOrigin/ajax/episode/list/$id", kotoAjaxHeaders))
-            .awaitSuccess().parseAs<KotoHtmlDto>().result ?: return emptyList()
+        val html = protectedResponse(GET("$kotoOrigin/ajax/episode/list/$id", kotoAjaxHeaders), KOTO_NAME)
+            .parseAs<KotoHtmlDto>().result ?: return emptyList()
         return Jsoup.parseBodyFragment(html).select("a[data-num][data-ids]").mapNotNull { link ->
             val number = link.attr("data-num").toDoubleOrNull() ?: return@mapNotNull null
             number to link.attr("data-ids").takeIf { it.isNotBlank() }.orEmpty()
@@ -2228,6 +2407,7 @@ class RentaroExtractor(
         streamHeaders: Headers,
         subtitles: List<Track>,
         hinted: Boolean = false,
+        fallbackQuality: String? = null,
         label: (String) -> String,
     ): List<Video> {
         val head = try {
@@ -2245,7 +2425,7 @@ class RentaroExtractor(
             return listOf(
                 Video(
                     videoUrl = playable,
-                    videoTitle = label("Auto"),
+                    videoTitle = label(fallbackQuality ?: "Auto"),
                     headers = streamHeaders,
                     subtitleTracks = subtitles,
                 ),
@@ -2254,7 +2434,7 @@ class RentaroExtractor(
 
         // The master is fetched again here. If that second answer is not a playlist, the library
         // returns the master's own URL as a stream, which no variant of a real master ever is.
-        return runCatching {
+        val variants = runCatching {
             playlistUtils.extractFromHls(
                 playlistUrl = url,
                 videoNameGen = { variant -> label(hlsHeightLabel(variant)) },
@@ -2263,6 +2443,29 @@ class RentaroExtractor(
                 videoHeaders = streamHeaders,
             )
         }.getOrDefault(emptyList()).filterNot { it.videoUrl == url }
+        if (variants.isEmpty()) {
+            if (fallbackQuality == null) return emptyList()
+            val playable = if (hinted) hlsHintedUrl(url) ?: url else url
+            return listOf(
+                Video(
+                    videoUrl = playable,
+                    videoTitle = label(fallbackQuality),
+                    headers = streamHeaders,
+                    subtitleTracks = subtitles,
+                ),
+            )
+        }
+        if (!hinted) return variants
+        return variants.map { video ->
+            val hintedUrl = hlsHintedUrl(video.videoUrl) ?: return@map video
+            Video(
+                videoUrl = hintedUrl,
+                videoTitle = video.videoTitle,
+                headers = video.headers,
+                subtitleTracks = video.subtitleTracks,
+                audioTracks = video.audioTracks,
+            )
+        }
     }
 
     /**
@@ -2373,7 +2576,11 @@ class RentaroExtractor(
         // A gated page names no token; its own Turnstile widget mints one after verifying. Run that
         // verification in a WebView and carry the token out, rather than giving up on the page.
         val apiToken = player.apiToken?.takeIf { it.isNotBlank() }
-            ?: HaruGate.token(playerUrl.toString(), "$playerOrigin/")
+            ?: if (player.requiresVerification) {
+                HaruGate.token(playerUrl.toString(), "$playerOrigin/")
+            } else {
+                null
+            }
         if (apiToken.isNullOrBlank()) {
             if (player.requiresVerification) {
                 throw ProviderVerificationRequired(
@@ -2412,7 +2619,7 @@ class RentaroExtractor(
         // `/generate.php` now takes the `gen_token` the stream reply signs for the requester's
         // address range; the page's own single-use `apiToken` is refused with 403.
         val generateToken = stream.genToken?.takeIf { it.isNotBlank() } ?: apiToken
-        for (url in urls.distinctBy { it.toHttpUrlOrNull()?.host }) {
+        for (url in urls.distinctBy { raw -> raw.toHttpUrlOrNull()?.let { "${it.host}${it.encodedPath}" } ?: raw }) {
             val rows = haruStream(url, streamHeaders, generateToken, subtitles)
             if (rows.isNotEmpty()) return rows
         }
@@ -2473,9 +2680,15 @@ class RentaroExtractor(
             is JsonPrimitive -> {
                 if (!listed.isString) return emptyList()
                 val wasm = stream.vs?.wasmUrl?.let { module ->
-                    client.newCall(GET(module, haruHeaders("$playerOrigin/"), HARU_NO_CACHE))
-                        .awaitSuccess()
-                        .use { it.body.bytes() }
+                    try {
+                        client.newCall(GET(module, haruHeaders("$playerOrigin/"), HARU_NO_CACHE))
+                            .awaitSuccess()
+                            .use { it.body.bytes() }
+                    } catch (_: HttpException) {
+                        null
+                    } catch (_: IOException) {
+                        null
+                    }
                 } ?: stream.vs?.wasm?.decodeBase64()?.toByteArray()
                     ?: return emptyList()
                 VidSrcCipher.open(listed.content, wasm)
@@ -2494,18 +2707,47 @@ class RentaroExtractor(
             .map { Track(it.url!!, it.lang?.takeIf { lang -> lang.isNotBlank() } ?: "Unknown") }
     }
 
-    /** One mirror's rows. Prefers `/pli/<P>` for static `/pl/<P>` routes so tokens are server-stamped. */
+    /**
+     * One mirror's rows. Rewrites static `/pl/<P>` to `/pli/<P>` and adaptive/photo-prepend
+     * `/pla/<P>` or `/plp/<P>[/<Q>]` to `/plai/<P>/master.m3u8` so tokens are server-stamped and
+     * segments are served as plain fMP4 rather than photo-prepended MPEG-TS.
+     */
     private suspend fun haruStream(url: String, streamHeaders: Headers, apiToken: String, subtitles: List<Track>): List<Video> {
         val stream = url.toHttpUrlOrNull() ?: return emptyList()
         val token = haruToken(stream, streamHeaders, apiToken) ?: return emptyList()
-        val stamped = HARU_STATIC_PL_REGEX.takeIf { it.containsMatchIn(url) }
-            ?.let { HARU_STATIC_PL_PREFIX_REGEX.replaceFirst(url, "/pli/$1").toHttpUrlOrNull() }
-        for (candidate in listOfNotNull(stamped, stream)) {
+        for (candidate in haruStreamCandidates(stream)) {
             val master = candidate.newBuilder().addQueryParameter("token", token).build().toString()
             val rows = hlsRows(master, streamHeaders, subtitles) { height -> haruLabel(height, subtitles.size) }
             if (rows.isNotEmpty()) return rows
         }
         return emptyList()
+    }
+
+    /** Rewrites [stream]'s path for native token-stamped playback while keeping query/fragment intact. */
+    private fun haruStreamCandidates(stream: HttpUrl): List<HttpUrl> {
+        val path = stream.encodedPath
+        val candidates = mutableListOf<HttpUrl>()
+        val adaptive = HARU_ADAPTIVE_PL_REGEX.find(path)
+        if (adaptive != null) {
+            val id = adaptive.groupValues[1]
+            val plaiPath = HARU_ADAPTIVE_PL_REGEX.replaceFirst(path, "/plai/$id/master.m3u8")
+            candidates += stream.newBuilder().encodedPath(plaiPath).build()
+            if (adaptive.value.startsWith("/plp/")) {
+                val pliPath = HARU_ADAPTIVE_PL_REGEX.replaceFirst(path, "/pli/$id")
+                candidates += stream.newBuilder().encodedPath(pliPath).build()
+            }
+        } else {
+            val staticMatch = HARU_STATIC_PL_REGEX.find(path)
+            if (staticMatch != null) {
+                val pliPath = HARU_STATIC_PL_REGEX.replaceFirst(
+                    path,
+                    "/pli/${staticMatch.groupValues[1]}${staticMatch.groupValues[2]}",
+                )
+                candidates += stream.newBuilder().encodedPath(pliPath).build()
+            }
+        }
+        candidates += stream
+        return candidates.distinct()
     }
 
     private suspend fun haruToken(stream: HttpUrl, streamHeaders: Headers, apiToken: String): String? {
@@ -2627,7 +2869,23 @@ class RentaroExtractor(
 
         return coroutineScope {
             val subtitles = async { fluxSubtitles(media, subLimit) }
-            val links = FLUX_SERVERS.parallelCatchingFlatMap { server -> fluxLinks(server, media) }
+            val challenge = AtomicReference<Throwable?>(null)
+            val links = FLUX_SERVERS.parallelCatchingFlatMap { server ->
+                try {
+                    fluxLinks(server, media)
+                } catch (e: IOException) {
+                    if (e.isCloudflareChallengeError()) challenge.compareAndSet(null, e)
+                    throw e
+                } catch (e: ProviderVerificationRequired) {
+                    challenge.compareAndSet(null, e)
+                    throw e
+                }
+            }
+            if (links.isEmpty()) {
+                subtitles.cancel()
+                challenge.get()?.let { throw it }
+                return@coroutineScope emptyList()
+            }
             val tracks = subtitles.await()
             val streamHeaders = headers.newBuilder()
                 .set("Referer", "$FLUX_ORIGIN/")
@@ -2636,7 +2894,8 @@ class RentaroExtractor(
             links.parallelCatchingFlatMap { link ->
                 if (link.type == "hls" || link.type == "m3u8") {
                     hlsRows(link.url, streamHeaders, tracks, hinted = true) { height ->
-                        fluxLabel(link.server, link.height?.let { "${it}p" } ?: height, tracks.size, "HLS")
+                        val resolvedHeight = height.takeIf { it != "Auto" } ?: link.height?.let { "${it}p" } ?: "Auto"
+                        fluxLabel(link.server, resolvedHeight, tracks.size, "HLS")
                     }
                 } else if (link.type == "dash" || link.type == "mpd") {
                     fluxDashVideos(link, streamHeaders, tracks)
@@ -2670,14 +2929,10 @@ class RentaroExtractor(
         val representations = mpd.getElementsByTag("Representation")
         val height = representations.mapNotNull { it.attr("height").toIntOrNull() }.maxOrNull() ?: link.height
         val hevc = representations.any { it.attr("codecs").contains("hev1", true) || it.attr("codecs").contains("hvc1", true) }
-        val bases = mpd.children().filter { it.tagName() == "BaseURL" }
-        if (bases.isEmpty()) {
+        if (mpd.children().none { it.tagName() == "BaseURL" }) {
             mpd.prependElement("BaseURL").text(url.toString())
-        } else {
-            bases.forEach { base ->
-                base.text(url.resolve(base.text())?.toString() ?: return emptyList())
-            }
         }
+        if (!resolveDashBaseUrls(mpd, url)) return emptyList()
 
         // A real .mpd file also gives extension-based players the correct container for the
         // provider's extensionless proxy URLs. This is the same strategy Sora uses.
@@ -2696,11 +2951,30 @@ class RentaroExtractor(
         )
     }
 
+    /** Resolves relative `<BaseURL>` children recursively across MPD, Period, AdaptationSet and Representation. */
+    private fun resolveDashBaseUrls(element: Element, parentBase: HttpUrl): Boolean {
+        val directBases = element.children().filter { it.tagName() == "BaseURL" }
+        var effectiveBase = parentBase
+        if (directBases.isNotEmpty()) {
+            directBases.forEach { base ->
+                val resolved = parentBase.resolve(base.text().trim()) ?: return false
+                base.text(resolved.toString())
+            }
+            effectiveBase = directBases.first().text().toHttpUrlOrNull() ?: return false
+        }
+        for (child in element.children()) {
+            if (child.tagName() in FLUX_DASH_BASE_TAGS && !resolveDashBaseUrls(child, effectiveBase)) {
+                return false
+            }
+        }
+        return true
+    }
+
     /** The playable links [server] gives for [media], opened. */
     private suspend fun fluxLinks(server: FluxServer, media: FluxMedia): List<FluxLink> {
         val token = fluxToken(server.key, media) ?: return emptyList()
         val url = fluxUrl("$FLUX_ORIGIN/backend/servers/${server.key}", server.key, token, media)
-        val reply = client.newCall(GET(url.toString(), fluxHeaders(media))).awaitSuccess().parseAs<FluxSourcesDto>()
+        val reply = protectedResponse(GET(url.toString(), fluxHeaders(media)), FLUX_NAME).parseAs<FluxSourcesDto>()
         if (!reply.success) return emptyList()
 
         return reply.links.orEmpty()
@@ -2721,7 +2995,7 @@ class RentaroExtractor(
         return try {
             val token = fluxToken(FLUX_SUBTITLE_PATH, media) ?: return emptyList()
             val url = fluxUrl("$FLUX_SUBTITLE_ORIGIN/backend/subtitle", FLUX_SUBTITLE_PATH, token, media)
-            client.newCall(GET(url.toString(), fluxHeaders(media))).awaitSuccess().parseAs<FluxCaptionsDto>()
+            protectedResponse(GET(url.toString(), fluxHeaders(media)), FLUX_NAME).parseAs<FluxCaptionsDto>()
                 .captions.orEmpty()
                 .filter { it.file?.startsWith("http") == true }
                 .sortedByDescending { it.display.equals("English", ignoreCase = true) }
@@ -2732,6 +3006,8 @@ class RentaroExtractor(
         } catch (_: IOException) {
             emptyList()
         } catch (_: SerializationException) {
+            emptyList()
+        } catch (_: ProviderUnavailable) {
             emptyList()
         }
     }
@@ -2772,10 +3048,14 @@ class RentaroExtractor(
 
         repeat(FLUX_TOKEN_ATTEMPTS) {
             val reply = try {
-                client.newCall(POST("$FLUX_ORIGIN${ZxcCipher.TOKEN_ENDPOINT}", fluxHeaders(referer), body)).awaitSuccess().parseAs<FluxTokenDto>()
+                protectedResponse(
+                    POST("$FLUX_ORIGIN${ZxcCipher.TOKEN_ENDPOINT}", fluxHeaders(referer), body),
+                    FLUX_NAME,
+                ).parseAs<FluxTokenDto>()
             } catch (_: HttpException) {
                 null
-            } catch (_: IOException) {
+            } catch (e: IOException) {
+                if (e.isCloudflareChallengeError()) throw e
                 null
             } catch (_: SerializationException) {
                 null
@@ -2954,15 +3234,16 @@ class RentaroExtractor(
                 val url = source.url?.takeIf { it.isNotBlank() }?.let(VidrockCipher::decrypt)
                     ?.takeIf { it.startsWith("http") }
                     ?: return@mapNotNull null
-                name to url
+                Triple(name, source.language?.trim()?.takeIf { it.isNotBlank() }, url)
             }
             val tracks = captions.await()
 
-            streams.parallelCatchingFlatMap { (name, url) ->
+            streams.parallelCatchingFlatMap { (name, language, url) ->
                 hlsRows(url, ishiHeaders, tracks, hinted = true) { quality ->
                     listOfNotNull(
                         "$ISHI_NAME/$name",
                         quality,
+                        language,
                         "HLS",
                         "${tracks.size} subs".takeIf { tracks.isNotEmpty() },
                     ).joinToString(" · ")
@@ -3032,24 +3313,35 @@ class RentaroExtractor(
             "tv/$tmdbId/$seasonId/$episodeId"
         }
 
+        val session = vidFast.openSession(path) ?: return emptyList()
+        val serverList = vidFast.servers(session)
+        val selected = serverList.filter { server -> server.name in VIDFAST_SERVERS }
+        if (selected.isEmpty()) return emptyList()
+
         return coroutineScope {
             val wyzieSubs = async { vidFastSubtitles(tmdbId, seasonId, episodeId, isMovie, subLimit) }
-            val session = vidFast.openSession(path) ?: return@coroutineScope emptyList()
-            val serverList = vidFast.servers(session)
-            if (serverList.isEmpty()) return@coroutineScope emptyList()
-
-            val selected = serverList.filter { server -> server.name in VIDFAST_SERVERS }
-                .ifEmpty { serverList.take(3) }
-            val subtitles = wyzieSubs.await()
+            val challenge = AtomicReference<Throwable?>(null)
 
             // Servers are independent, so one failing or returning 404 must not lose the others.
-            selected.parallelCatchingFlatMap { server ->
+            val videos = selected.parallelCatchingFlatMap { server ->
                 val data = server.data?.takeIf { it.isNotBlank() }
                     ?: return@parallelCatchingFlatMap emptyList()
-                val stream = vidFast.fetchStream(session, data)
-                    ?: return@parallelCatchingFlatMap emptyList()
-                vidFastVideosForStream(server, stream, subtitles, subLimit)
+                val stream = try {
+                    vidFast.fetchStream(session, data)
+                } catch (e: IOException) {
+                    if (e.isCloudflareChallengeError()) challenge.compareAndSet(null, e)
+                    throw e
+                } catch (e: ProviderVerificationRequired) {
+                    challenge.compareAndSet(null, e)
+                    throw e
+                } ?: return@parallelCatchingFlatMap emptyList()
+                vidFastVideosForStream(server, stream, wyzieSubs.await(), subLimit)
             }
+            if (videos.isEmpty()) {
+                wyzieSubs.cancel()
+                challenge.get()?.let { throw it }
+            }
+            videos
         }
     }
 
@@ -3067,11 +3359,16 @@ class RentaroExtractor(
         // the server flags noReferrer.
         val playbackHeaders = when {
             parsed.headers.isNotEmpty() -> headers.newBuilder().apply {
+                removeAll("X-Requested-With")
                 removeAll("Referer")
                 removeAll("Origin")
                 parsed.headers.forEach { (k, v) -> set(k, v) }
             }.build()
-            stream.noReferrer -> headers.newBuilder().removeAll("Referer").removeAll("Origin").build()
+            stream.noReferrer -> headers.newBuilder()
+                .removeAll("X-Requested-With")
+                .removeAll("Referer")
+                .removeAll("Origin")
+                .build()
             else -> vidFastHeaders()
         }
 
@@ -3101,19 +3398,15 @@ class RentaroExtractor(
             )
         }
 
-        val expanded = hlsRows(url, playbackHeaders, subtitles, hinted = true) { res ->
+        return hlsRows(
+            url = url,
+            streamHeaders = playbackHeaders,
+            subtitles = subtitles,
+            hinted = true,
+            fallbackQuality = quality,
+        ) { res ->
             vidFastLabel(name, res, url, isMp4 = false, isDash = false, subCount = subtitles.size)
         }
-        if (expanded.isNotEmpty()) return expanded
-
-        return listOf(
-            Video(
-                videoUrl = url,
-                videoTitle = vidFastLabel(name, quality, url, isMp4 = false, isDash = false, subCount = subtitles.size),
-                headers = playbackHeaders,
-                subtitleTracks = subtitles,
-            ),
-        )
     }
 
     private data class FastStreamUrl(
@@ -3196,7 +3489,7 @@ class RentaroExtractor(
                 val name = track.display?.takeIf { it.isNotBlank() }
                     ?: track.language?.takeIf { it.isNotBlank() }
                     ?: return@mapNotNull null
-                Track(file, name)
+                Track(subtitleHintedUrl(file, "srt", name), name)
             }
             .sortedBy { track -> if (track.lang.startsWith("English", true)) 0 else 1 }
             .take(subLimit)
@@ -3517,12 +3810,36 @@ class RentaroExtractor(
             // though it were a file offers a single unselectable rendition, so
             // HLS is expanded into its variants here. DASH has no equivalent
             // parser and is passed through whole for the player to resolve.
-            val isHls = candidate.type.equals("hls", ignoreCase = true) ||
+            val lowerPath = candidate.url.substringBefore('?').substringBefore('#').lowercase()
+            val ambiguousMp4 = candidate.type.equals("mp4", ignoreCase = true) &&
+                !lowerPath.endsWith(".mp4") &&
+                !lowerPath.endsWith(".mkv") &&
+                !lowerPath.endsWith(".mpd")
+            val declaredHls = candidate.type.equals("hls", ignoreCase = true) ||
                 candidate.type.equals("m3u8", ignoreCase = true) ||
                 ".m3u8" in candidate.url.lowercase()
+            val sniffedHls = !declaredHls && (
+                "/getm3u8/" in lowerPath ||
+                    (provider == "awsind" && ambiguousMp4 && isHlsPlaylistResponse(candidate.url, candidate.videoHeaders))
+                )
+            val isHls = declaredHls || sniffedHls
             if (!isHls) return@flatMap asSingleFile
 
-            runCatching {
+            val hlsLabel = if (sniffedHls && label.endsWith(" · MP4")) "${label.removeSuffix(" · MP4")} · HLS" else label
+            val hlsSingleFile = if (!sniffedHls) {
+                asSingleFile
+            } else {
+                listOf(
+                    Video(
+                        videoUrl = hlsHintedUrl(candidate.url) ?: candidate.url,
+                        videoTitle = hlsLabel,
+                        headers = candidate.videoHeaders,
+                        subtitleTracks = candidate.subtitles,
+                    ),
+                )
+            }
+
+            val expanded = runCatching {
                 playlistUtils.extractFromHls(
                     playlistUrl = candidate.url,
                     // PlaylistUtils names a playlist with no variants "Video",
@@ -3534,13 +3851,36 @@ class RentaroExtractor(
                     // claimed: PureWave says "1080p" for a master whose only
                     // variant is 720p, which read "1080p · … · 720p".
                     videoNameGen = { variant ->
-                        if (variant.equals("Video", ignoreCase = true)) label else "${labelWithoutHeight(label)} · $variant"
+                        if (variant.equals("Video", ignoreCase = true)) hlsLabel else "${labelWithoutHeight(hlsLabel)} · $variant"
                     },
                     subtitleList = candidate.subtitles,
                     masterHeaders = candidate.videoHeaders,
                     videoHeaders = candidate.videoHeaders,
                 )
-            }.getOrDefault(emptyList()).ifEmpty { asSingleFile }
+            }.getOrDefault(emptyList()).let { rows ->
+                if (!sniffedHls) {
+                    rows
+                } else {
+                    rows.map { video ->
+                        val hintedUrl = hlsHintedUrl(video.videoUrl) ?: return@map video
+                        Video(
+                            videoUrl = hintedUrl,
+                            videoTitle = video.videoTitle,
+                            headers = video.headers,
+                            subtitleTracks = video.subtitleTracks,
+                            audioTracks = video.audioTracks,
+                        )
+                    }
+                }
+            }.ifEmpty { hlsSingleFile }
+
+            if (provider == "nitro") {
+                expanded.parallelMapNotNull { video ->
+                    video.takeIf { isNitroHlsPlayable(it.videoUrl, it.headers ?: candidate.videoHeaders) }
+                }
+            } else {
+                expanded
+            }
         }
     }
 
@@ -3616,7 +3956,9 @@ class RentaroExtractor(
             return false
         }
         val host = candidate.url.toHttpUrlOrNull()?.host ?: return false
-        return host.endsWith("workers.dev") || host.endsWith("googleusercontent.com")
+        return host.endsWith("workers.dev") ||
+            host.endsWith("googleusercontent.com") ||
+            host.endsWith(".r2.cloudflarestorage.com")
     }
 
     /**
@@ -3651,6 +3993,78 @@ class RentaroExtractor(
         val mp4 = head.size >= 8 && String(head, 4, 4, Charsets.US_ASCII) == "ftyp"
         val mpegTs = head[0] == 0x47.toByte()
         return matroska || mp4 || mpegTs
+    }
+
+    /**
+     * Checks Nitro's first media segment directly because its master playlists expose height-labeled
+     * variants (skipping [withResolutions]) whose segments can be 70-byte PNGs, 404 JSON, or
+     * MPEG-TS wrapped behind PNG/BMP headers that native players reject. Keeps the row on I/O errors
+     * so a slow probe never hides a playable source.
+     */
+    private suspend fun isNitroHlsPlayable(playlistUrl: String, videoHeaders: Headers): Boolean = try {
+        val (resolvedUrl, body) = fetchNitroPlaylist(playlistUrl, videoHeaders) ?: return false
+        val firstRef = body.lineSequence()
+            .map(String::trim)
+            .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+            ?: return false
+        val targetUrl = resolvedUrl.resolve(firstRef) ?: return false
+
+        val mediaUrl = if ("#EXT-X-STREAM-INF" in body) {
+            val (variantUrl, variantBody) = fetchNitroPlaylist(targetUrl.toString(), videoHeaders) ?: return false
+            val segRef = variantBody.lineSequence()
+                .map(String::trim)
+                .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+                ?: return false
+            variantUrl.resolve(segRef) ?: return false
+        } else {
+            targetUrl
+        }
+
+        val probeHeaders = videoHeaders.newBuilder().set("Range", "bytes=0-").build()
+        mediaProbeClient.newCall(GET(mediaUrl.toString(), probeHeaders)).await().use {
+            if (!it.isSuccessful) return@use false
+            val head = runCatching {
+                val source = it.body.source()
+                source.request(16)
+                source.buffer.readByteArray(minOf(16L, source.buffer.size))
+            }.getOrElse { ByteArray(0) }
+            isMediaSignature(head) || isFmp4Segment(head)
+        }
+    } catch (_: IOException) {
+        true
+    }
+
+    private suspend fun fetchNitroPlaylist(url: String, videoHeaders: Headers): Pair<HttpUrl, String>? {
+        val response = mediaProbeClient.newCall(GET(url, videoHeaders)).await()
+        return response.use {
+            if (!it.isSuccessful) return@use null
+            val text = it.body.string().trimStart('\uFEFF', ' ', '\r', '\n', '\t')
+            if (!text.startsWith("#EXTM3U")) return@use null
+            it.request.url to text
+        }
+    }
+
+    private suspend fun isHlsPlaylistResponse(url: String, videoHeaders: Headers): Boolean = try {
+        val probeHeaders = videoHeaders.newBuilder().set("Range", "bytes=0-63").build()
+        mediaProbeClient.newCall(GET(url, probeHeaders)).await().use { response ->
+            if (!response.isSuccessful) return@use false
+            val contentType = response.header("Content-Type").orEmpty()
+            if (contentType.contains("mpegurl", ignoreCase = true)) return@use true
+            val head = runCatching {
+                val source = response.body.source()
+                source.request(64)
+                source.buffer.readByteArray(minOf(64L, source.buffer.size))
+            }.getOrElse { ByteArray(0) }
+            String(head, Charsets.UTF_8).trimStart('\uFEFF', ' ', '\r', '\n', '\t').startsWith("#EXTM3U")
+        }
+    } catch (_: IOException) {
+        false
+    }
+
+    private fun isFmp4Segment(head: ByteArray): Boolean {
+        if (head.size < 8) return false
+        val box = String(head, 4, 4, Charsets.US_ASCII)
+        return box == "styp" || box == "moof" || box == "sidx"
     }
 
     private val mediaProbeClient: OkHttpClient by lazy {
@@ -3813,7 +4227,7 @@ class RentaroExtractor(
             val href = match.groupValues[1].unescapeHtml().replace(" ", "%20")
             val host = href.toHttpUrlOrNull()?.host ?: return@mapNotNull null
             when {
-                host.endsWith("workers.dev") -> HubFile(href, "Direct")
+                host.endsWith("workers.dev") || host.endsWith(".r2.cloudflarestorage.com") -> HubFile(href, "Direct")
                 host.split('.').let { "hubcloud" in it } && isHubDirectHost(host) ->
                     resolveGoogleDownload(href)?.let { HubFile(it, "10Gbps · no seek") }
                 else -> null
@@ -4019,7 +4433,7 @@ class RentaroExtractor(
         val container = when {
             type.equals("mpd", ignoreCase = true) || ".mpd" in lower -> "DASH"
             type.equals("hls", ignoreCase = true) ||
-                type.equals("m3u8", ignoreCase = true) || ".m3u8" in lower -> "HLS"
+                type.equals("m3u8", ignoreCase = true) || ".m3u8" in lower || "/getm3u8/" in lower -> "HLS"
             ".mkv" in lower -> "MKV"
             ".mp4" in lower || type.equals("mp4", ignoreCase = true) -> "MP4"
             else -> null
@@ -4137,15 +4551,17 @@ class RentaroExtractor(
     private fun randomSalt(): String = (1..NEXUS_SALT_LENGTH).map { NEXUS_SALT_ALPHABET.random() }.joinToString("")
 
     /**
-     * Extracts a numeric quality value for sorting. Maps "4K" to 2160
-     * so it sorts above 1080p instead of being treated as 0.
+     * Extracts a numeric quality value for sorting. Strips the server prefix,
+     * codec tags (x264/x265) and file sizes (500 MB / 1080 MB) first, then prefers
+     * explicit `<height>p` or `4K` (mapped to 2160) before bare standard heights.
      */
     private fun extractQualityValue(quality: String): Int {
-        val match = qualityRegex.find(quality)
-        if (match != null) {
-            return match.groupValues[1].toIntOrNull() ?: 0
-        }
-        if (quality.contains("4k", ignoreCase = true)) return 2160
+        val cleaned = quality.substringAfter(" · ", quality)
+            .replace(NEXUS_SIZE_REGEX, " ")
+            .replace(NEXUS_CODEC_NOISE_REGEX, " ")
+        NEXUS_EXPLICIT_HEIGHT_REGEX.find(cleaned)?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
+        if (QUALITY_4K_REGEX.containsMatchIn(cleaned)) return 2160
+        QUALITY_BARE_HEIGHT_REGEX.find(cleaned)?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
         return 0
     }
 
@@ -4157,12 +4573,10 @@ class RentaroExtractor(
         private const val VIDLINK_ORIGIN = "https://vidlink.pro"
 
         /**
-         * Sent as `X-Playback-Environment` on the API call. The site's own
-         * player sends this, and it changes the response substantially:
-         * without it the API returns progressive HEVC MP4s on a CDN that
-         * rejects direct requests, with it a DASH manifest plus the signed
-         * CloudFront cookie needed to fetch it. Captured from a working
-         * browser session and confirmed against the live API.
+         * Sent as `X-Playback-Environment` on the API call. Matches what the site's
+         * player sends: steers the API toward playable DASH/HLS streams (with signed
+         * cookies when required) and guards against unusable progressive redirects
+         * such as `fzmovies.cms`.
          */
         private const val VIDLINK_PLAYBACK_ENV = "dash-hevc"
 
@@ -4182,6 +4596,7 @@ class RentaroExtractor(
         // needs no external decryption service and no browser runtime.
         private const val CINEFLIX_NAME = "Dave"
         private const val CINEFLIX_API_BASE = "https://cineflix.st"
+        private val CINEFLIX_NON_ALNUM_REGEX = Regex("[^a-z0-9]+")
 
         // Screenscape (screenscape.me) aggregates about twenty upstream servers behind one
         // encrypted API; see [ScreenscapeCipher].
@@ -4241,6 +4656,8 @@ class RentaroExtractor(
         // offers plays through MegaPlay/VidTube, whose sources are sealed by [MegaPlayCipher].
         private const val KOTO_NAME = "Koto"
         private const val KOTO_ORIGIN = "https://anikototv.bz"
+        private const val KOTO_SUBTITLE_PREFIX = "rentaro-koto-"
+        private const val KOTO_SUBTITLE_TTL_MS = 24 * 60 * 60 * 1000L
 
         /** MegaPlay CDN choices not listed: `tcdn` (HD-1) wraps its segments in PNG. */
         private val KOTO_SKIPPED_CDNS = setOf("tcdn")
@@ -4290,11 +4707,15 @@ class RentaroExtractor(
         private const val HARU_TOKEN_TTL_MS = 20 * 60 * 1000L
 
         /**
-         * Static tokenless master playlists (`/pl/<P>` and the photo-prepend `/plp/<P>`), whose
-         * native-HLS equivalent is `/pli/<P>`; that route stamps its token into every URL.
+         * Static tokenless playlists from live `player.js`:
+         *  - `/pl/<P>[/master.m3u8]` maps to `/pli/<P>[/master.m3u8]` (server-stamped iOS route).
+         *  - `/pla/<P>[/master.m3u8]` and photo-prepend `/plp/<P>[/<32-hex-Q>|/master.m3u8]` map
+         *    to `/plai/<P>/master.m3u8` (server-stamped adaptive plain-fMP4 route).
          */
-        private val HARU_STATIC_PL_REGEX = Regex("""/(?:pl|plp)/[A-Za-z0-9_-]{40,160}(?:/master\.m3u8)?/?(?:$|\?|#)""")
-        private val HARU_STATIC_PL_PREFIX_REGEX = Regex("""/(?:pl|plp)/([A-Za-z0-9_-]{40,160})""")
+        private val HARU_STATIC_PL_REGEX =
+            Regex("""/pl/([A-Za-z0-9_-]{40,160})(/master\.m3u8)?/?$""")
+        private val HARU_ADAPTIVE_PL_REGEX =
+            Regex("""/(?:plp|pla)/([A-Za-z0-9_-]{40,160})(?:/[0-9a-f]{32}|/master\.m3u8)?/?$""")
 
         /** Tries at `/generate.php`, three seconds apart: the throttle it answers with lasts about ten. */
         private const val HARU_TOKEN_ATTEMPTS = 4
@@ -4470,11 +4891,12 @@ class RentaroExtractor(
         )
 
         /**
-         * Sirius and Lisbon returned no playable streams in the 18 December 2026 matrix check
-         * (Lisbon returned 404 on K-Drama and empty elsewhere). Both remain selectable, but a
-         * server advertised as "ok" is not enough to enable it by default.
+         * Sirius, Lisbon, and Polaris returned no playable streams in the 18-19 December 2026
+         * matrix checks (Lisbon returned 404 or dead-variant masters; Sirius returned 500; Polaris
+         * served 72B WebP placeholders on seg[0] and WebP/PNG-wrapped TS on seg[1]+). They remain
+         * selectable, but a server advertised as "ok" is not enough to enable it by default.
          */
-        val CINEJOY_OFFLINE_SERVERS: Set<String> = setOf("Lisbon", "Sirius")
+        val CINEJOY_OFFLINE_SERVERS: Set<String> = setOf("Lisbon", "Sirius", "Polaris")
 
         val CINEJOY_SERVER_DEFAULT: Set<String> = CINEJOY_SERVERS.toSet() - CINEJOY_OFFLINE_SERVERS
 
@@ -4600,7 +5022,16 @@ class RentaroExtractor(
         private val NEXUS_EPISODE_TAG_REGEX = Regex("""\bS\d{1,2}E\d{1,4}\b""", RegexOption.IGNORE_CASE)
 
         /** Upstream names the newer scrapers lead their quality strings with. */
-        private val NEXUS_UPSTREAM_NAMES = setOf("purstream", "pulse", "vixolity", "icemango", "mahalala")
+        private val NEXUS_UPSTREAM_NAMES = setOf(
+            "purstream",
+            "pulse",
+            "vixolity",
+            "icemango",
+            "mahalala",
+            "hguider",
+            "fsl",
+            "direct r2",
+        )
 
         /**
          * Codec tags whose digits would otherwise be read as a resolution.
@@ -4633,7 +5064,7 @@ class RentaroExtractor(
             // 4k-Hublink leads its quality string with the file host ("HubDrive | 11.4 GB | …"),
             // which otherwise read as a language: "HubCloud, Hindi, English audio".
             "hubcloud", "hubdrive", "hubcdn", "gdflix", "pixeldrain", "filepress", "gofile",
-            "direct", "10gbps",
+            "direct", "direct r2", "fsl", "hguider", "10gbps",
         )
 
         /**
@@ -4696,10 +5127,12 @@ class RentaroExtractor(
         val NEXUS_PROVIDER_DEFAULT: Set<String> = setOf(
             "castle", // CastVid - HLS across movies, TV, anime, and K-Drama
             "mahalala", // Mahalala - 1080p HEVC DASH across movies, TV, anime, and K-Drama
-            "nitro", // Nitro - HLS across movies, anime, and K-Drama
             "streamflix", // StremFx - MKV across all 5 categories
             "purstream", // PureWave - HLS across TV and anime
         )
+
+        /** Scrapers serving dead PNG placeholders, 404s, or PNG/BMP-wrapped TS segments when tested. */
+        private val NEXUS_BROKEN_SEGMENTS = setOf("nitro")
 
         /** Scrapers whose hubcloud/R2 mirrors consistently failed with 403 quota/429 when tested. */
         private val NEXUS_QUOTA_BLOCKED = setOf("k4khdhub", "k4khdhub-direct")
@@ -4746,6 +5179,7 @@ class RentaroExtractor(
                 provider.scraper in NEXUS_QUOTA_BLOCKED -> " - quota / host blocked when tested"
                 provider.scraper in NEXUS_NO_VIDEO -> " - no video when tested"
                 provider.scraper in NEXUS_UPSTREAM_BLOCKED -> " - host refuses playback"
+                provider.scraper in NEXUS_BROKEN_SEGMENTS -> " - invalid or wrapped segments when tested"
                 provider.scraper in NEXUS_CHALLENGE_REQUIRED -> " - challenge required"
                 provider.scraper in NEXUS_COOKIE_REQUIRED -> " - needs a Febbox login"
                 else -> ""
@@ -4769,6 +5203,9 @@ class RentaroExtractor(
 
         // Their token embeds an expiry; the site itself signs ~2 minutes ahead.
         private const val VIDLINK_TOKEN_TTL_SECONDS = 120L
+        private val FLUX_DASH_BASE_TAGS = setOf("Period", "AdaptationSet", "Representation")
+        private val QUALITY_4K_REGEX = Regex("""\b4k\b""", RegexOption.IGNORE_CASE)
+        private val QUALITY_BARE_HEIGHT_REGEX = Regex("""(?<!\d)(2160|1440|1080|720|576|540|480|360|240)(?!\d)""")
         private val qualityRegex = Regex("""(\d{3,4})[pP]?""")
 
         /** The independent backend families offered in settings. */
@@ -4827,7 +5264,7 @@ class RentaroExtractor(
             FLUX_NAME -> "Original"
             SORA_NAME -> "Original"
             AKI_NAME -> "Original"
-            ISHI_NAME -> "Original"
+            ISHI_NAME -> "Multi-Lang"
             GAIA_NAME -> "Multi-Lang"
             MIRO_NAME -> "Multi-Lang"
             else -> "Unknown"

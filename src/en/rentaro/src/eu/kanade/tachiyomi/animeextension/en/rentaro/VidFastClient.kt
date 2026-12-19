@@ -4,7 +4,7 @@ import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.network.await
-import eu.kanade.tachiyomi.network.awaitSuccess
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -19,9 +19,12 @@ import kotlinx.serialization.json.longOrNull
 import okhttp3.Headers
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import okio.ByteString.Companion.decodeBase64
 import okio.ByteString.Companion.toByteString
+import java.io.IOException
 import java.math.BigInteger
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -63,15 +66,18 @@ import javax.crypto.spec.SecretKeySpec
 internal class VidFastClient(
     private val client: OkHttpClient,
     private val baseHeaders: Headers,
+    private val challengeClient: () -> OkHttpClient = { client },
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val random = SecureRandom()
 
+    private class CachedSlug(val value: String, val expiresAtMs: Long)
+
     private val scriptCache = ConcurrentHashMap<String, String>()
     private val artifactCache = ConcurrentHashMap<String, ArtifactConfig>()
     private val manifestCache = ConcurrentHashMap<String, ManifestInfo>()
-    private val serversSlugCache = ConcurrentHashMap<String, String>()
-    private val fetchSlugCache = ConcurrentHashMap<String, String>()
+    private val serversSlugCache = ConcurrentHashMap<String, CachedSlug>()
+    private val fetchSlugCache = ConcurrentHashMap<String, CachedSlug>()
 
     internal class Session(
         val pageUrl: String,
@@ -117,7 +123,7 @@ internal class VidFastClient(
     /** Opens a VidFast embed page and prepares a signed v3 session for it. */
     suspend fun openSession(path: String): Session? {
         val pageUrl = "$ORIGIN/$path"
-        val html = client.newCall(GET(pageUrl, pageHeaders())).awaitSuccess().use { it.body.string() }
+        val html = protectedResponse(GET(pageUrl, pageHeaders())).use { it.body.string() }
         val token = extractEscapedString(html, TOKEN_REGEX) ?: return null
         val artifact = extractEscapedString(html, ARTIFACT_REGEX) ?: return null
         val material = extractMaterial(html) ?: return null
@@ -145,41 +151,69 @@ internal class VidFastClient(
     /** Resolves the upstream server list for [session]. */
     suspend fun servers(session: Session): List<VidFastServerDto> {
         val manifestHash = session.config.manifestHash
-        val cachedSlug = serversSlugCache[manifestHash]
+        val cachedSlug = cachedSlug(serversSlugCache, manifestHash)
         if (cachedSlug != null) {
-            val reply = runCatching {
+            val reply = try {
                 callProtected(session, cachedSlug, "servers", mapOf("token" to JsonPrimitive(session.token)))
-            }.getOrNull()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ProviderVerificationRequired) {
+                throw e
+            } catch (e: IOException) {
+                if (e.isCloudflareChallengeError()) throw e
+                null
+            } catch (_: HttpException) {
+                null
+            }
             if (reply != null) return parseServers(reply)
-            serversSlugCache.remove(manifestHash, cachedSlug)
+            serversSlugCache.remove(manifestHash)
         }
 
         val slug = discoverRegionSlug(session, region = 1, token = session.token) ?: return emptyList()
-        serversSlugCache[manifestHash] = slug
         val reply = callProtected(session, slug, "servers", mapOf("token" to JsonPrimitive(session.token)))
             ?: return emptyList()
+        serversSlugCache[manifestHash] = CachedSlug(slug, System.currentTimeMillis() + SLUG_CACHE_TTL_MS)
         return parseServers(reply)
     }
 
     /** Resolves one server's stream payload using its opaque [serverData] token. */
     suspend fun fetchStream(session: Session, serverData: String): VidFastStreamDto? {
         val manifestHash = session.config.manifestHash
-        val cachedSlug = fetchSlugCache[manifestHash]
+        val cachedSlug = cachedSlug(fetchSlugCache, manifestHash)
         if (cachedSlug != null) {
-            val reply = runCatching {
+            val reply = try {
                 callProtected(session, cachedSlug, "fetch", mapOf("token" to JsonPrimitive(serverData)))
-            }.getOrNull()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ProviderVerificationRequired) {
+                throw e
+            } catch (e: IOException) {
+                if (e.isCloudflareChallengeError()) throw e
+                return null
+            } catch (_: HttpException) {
+                // Non-404 status (403/405/5xx) may indicate a rotated endpoint; invalidate and rediscover.
+                fetchSlugCache.remove(manifestHash)
+                null
+            }
             if (reply != null) return runCatching { json.decodeFromString<VidFastStreamDto>(reply) }.getOrNull()
-            // Only invalidate if the slug itself stopped existing; a 404 on one server (e.g. Delta)
-            // is a missing source on that provider, not a rotated endpoint.
-            return null
+            // A 404 on one server (e.g. Delta) is a missing source on that provider, not a rotated endpoint.
+            if (fetchSlugCache.containsKey(manifestHash)) return null
         }
 
         val slug = discoverRegionSlug(session, region = 2, token = serverData) ?: return null
-        fetchSlugCache[manifestHash] = slug
         val reply = callProtected(session, slug, "fetch", mapOf("token" to JsonPrimitive(serverData)))
             ?: return null
+        fetchSlugCache[manifestHash] = CachedSlug(slug, System.currentTimeMillis() + SLUG_CACHE_TTL_MS)
         return runCatching { json.decodeFromString<VidFastStreamDto>(reply) }.getOrNull()
+    }
+
+    private fun cachedSlug(cache: ConcurrentHashMap<String, CachedSlug>, key: String): String? {
+        val entry = cache[key] ?: return null
+        if (System.currentTimeMillis() >= entry.expiresAtMs) {
+            cache.remove(key, entry)
+            return null
+        }
+        return entry.value
     }
 
     private fun parseServers(plaintext: String): List<VidFastServerDto> = runCatching {
@@ -204,7 +238,18 @@ internal class VidFastClient(
         var loaderJs: String? = null
         var artIdx = -1
         for (path in searchPaths) {
-            val js = runCatching { fetchScript(path) }.getOrNull() ?: continue
+            val js = try {
+                fetchScript(path)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ProviderVerificationRequired) {
+                throw e
+            } catch (e: IOException) {
+                if (e.isCloudflareChallengeError()) throw e
+                null
+            } catch (_: HttpException) {
+                null
+            } ?: continue
             val idx = js.indexOf(artifact)
             if (idx >= 0) {
                 loaderJs = js
@@ -268,7 +313,9 @@ internal class VidFastClient(
         val extraHeaders = parseMuExtraHeaders(muSlice)
         val vmKeyEndpoint = VM_KEY_CALL_REGEX.find(postMc)?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
             ?: MU_ENDPOINT_ARRAY_REGEX.find(muSlice)?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
-            ?: muStrings.getOrNull(muStrings.indexOf("POST") + 1)
+            ?: muStrings.indexOf("POST")
+                .takeIf { it >= 0 }
+                ?.let { muStrings.getOrNull(it + 1) }
                 ?.takeIf { it.isNotBlank() && it !in extraHeaders }
             ?: "vm-key-v2"
 
@@ -329,9 +376,9 @@ internal class VidFastClient(
         return seen.toList()
     }
 
-    private suspend fun fetchScript(path: String): String = scriptCache[path] ?: client.newCall(
+    private suspend fun fetchScript(path: String): String = scriptCache[path] ?: protectedResponse(
         GET("$ORIGIN$path", pageHeaders()),
-    ).awaitSuccess().use { it.body.string() }.also { scriptCache[path] = it }
+    ).use { it.body.string() }.also { scriptCache[path] = it }
 
     /** Finds the matching `[[` opening the 2D integer array ending at [arrEnd]. */
     private fun findTableStart(source: String, arrEnd: Int): Int? {
@@ -416,8 +463,7 @@ internal class VidFastClient(
 
     private suspend fun loadManifest(manifestUrl: String): ManifestInfo? {
         manifestCache[manifestUrl]?.let { return it }
-        val bytes = client.newCall(GET("$ORIGIN$manifestUrl", pageHeaders()))
-            .awaitSuccess()
+        val bytes = protectedResponse(GET("$ORIGIN$manifestUrl", pageHeaders()))
             .use { it.body.bytes() }
         if (bytes.size < 128) return null
         if (String(bytes, 0, 4, Charsets.US_ASCII) != "VFM3") return null
@@ -466,9 +512,9 @@ internal class VidFastClient(
         } ?: return null
 
         val fileHex = vmcSection.fileNum.toString(16).padStart(4, '0')
-        val vfsBytes = client.newCall(
+        val vfsBytes = protectedResponse(
             GET("$ORIGIN${manifest.packageDir}/section-$fileHex.vfs", pageHeaders()),
-        ).awaitSuccess().use { it.body.bytes() }
+        ).use { it.body.bytes() }
         if (vfsBytes.size <= 96 + 16) return null
         if (String(vfsBytes, 0, 4, Charsets.US_ASCII) != "VFS3") return null
 
@@ -611,15 +657,54 @@ internal class VidFastClient(
         return String(plaintext, Charsets.UTF_8)
     }
 
+    private fun Throwable.isCloudflareChallengeError(): Boolean {
+        var current: Throwable? = this
+        val seen = mutableSetOf<Throwable>()
+        while (current != null && seen.add(current)) {
+            if (current::class.java.simpleName == "CloudflareChallengeException") return true
+            current = current.cause
+        }
+        return false
+    }
+
+    private fun checkCloudflareChallenge(response: Response) {
+        if (response.code != 403 && response.code != 503) return
+        val body = response.peekBody(4096).string()
+        if (response.header("cf-mitigated") == "challenge" ||
+            body.contains("challenges.cloudflare.com", true) ||
+            body.contains("Just a moment", true) ||
+            body.contains("Attention Required! | Cloudflare", true)
+        ) {
+            val host = response.request.url.host
+            response.close()
+            throw ProviderVerificationRequired(
+                "Wave ($host) requires browser verification. " +
+                    "Its protected API is not currently accessible; choose another Rentaro server.",
+            )
+        }
+    }
+
+    private suspend fun protectedResponse(request: Request): Response {
+        val response = challengeClient().newCall(request).await()
+        checkCloudflareChallenge(response)
+        if (!response.isSuccessful) {
+            val code = response.code
+            response.close()
+            throw HttpException(code)
+        }
+        return response
+    }
+
     private suspend fun postWithEarlyRetry(url: String, headers: Headers, body: String): String? {
         for (attempt in 0 until 3) {
-            val response = client.newCall(POST(url, headers, body.toRequestBody(JSON_MEDIA_TYPE))).await()
+            val response = challengeClient().newCall(POST(url, headers, body.toRequestBody(JSON_MEDIA_TYPE))).await()
             val code = response.code
             if (code == 425 && attempt < 2) {
                 response.close()
                 delay(100L * (attempt + 1))
                 continue
             }
+            checkCloudflareChallenge(response)
             return response.use {
                 if (!it.isSuccessful) {
                     if (code == 404) return@use null
@@ -889,6 +974,7 @@ internal class VidFastClient(
         private const val CURVE = "secp256r1"
         private const val SECTION_TYPE_VMC3 = 2
         private const val MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+        private const val SLUG_CACHE_TTL_MS = 30 * 60_000L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val SECTION_AAD_PREFIX = "vidfast/vm/v3/section-aad\u0000".toByteArray(Charsets.UTF_8)
 

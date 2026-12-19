@@ -9,6 +9,7 @@ import eu.kanade.tachiyomi.network.await
 import keiyoushi.utils.bodyString
 import keiyoushi.utils.parallelCatchingFlatMap
 import keiyoushi.utils.parallelCatchingMapNotNull
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
@@ -26,9 +27,9 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okio.ByteString.Companion.decodeBase64
 import java.io.IOException
-import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Movir (`movir.lol`), exposed in Rentaro as **Miro**.
@@ -120,82 +121,89 @@ internal class Movir(
             }
         }
 
+        val verificationError = AtomicReference<ProviderVerificationRequired?>(null)
         val videos = selected.parallelCatchingFlatMap { provider ->
-            when (provider.kind) {
-                ProviderKind.VIDY -> resolveVidyCity(
-                    provider = provider,
-                    tmdbId = tmdbId,
-                    title = title,
-                    year = year,
-                    imdbId = imdbId,
-                    season = season ?: 1,
-                    episode = episode ?: 1,
-                    isMovie = isMovie,
-                    subLimit = subLimit,
-                    fallbackSubs = { fallbackSubsDeferred.await() },
-                )
-                ProviderKind.MOVIEBOX -> resolveMovieBox(
-                    tmdbId = tmdbId,
-                    season = season,
-                    episode = episode,
-                    isMovie = isMovie,
-                    fallbackSubs = { fallbackSubsDeferred.await() },
-                )
-                ProviderKind.MOVILAX -> resolveMovilax(
-                    tmdbId = tmdbId,
-                    season = season,
-                    episode = episode,
-                    isMovie = isMovie,
-                    subLimit = subLimit,
-                    fallbackSubs = { fallbackSubsDeferred.await() },
-                )
-                ProviderKind.BANG -> resolveOnPage(
-                    site = MiroSession.Site.BANG,
-                    provider = provider,
-                    pageUrl = if (isMovie) {
-                        "$BANG_ORIGIN/embed/movie/$tmdbId"
-                    } else {
-                        "$BANG_ORIGIN/embed/tv/$tmdbId/$season/$episode"
-                    },
-                    subLimit = subLimit,
-                    fallbackSubs = { fallbackSubsDeferred.await() },
-                )
-                ProviderKind.PRIME -> resolveOnPage(
-                    site = MiroSession.Site.PRIME,
-                    provider = provider,
-                    pageUrl = if (isMovie) {
-                        "$PRIME_ORIGIN/$PRIME_SLUG/movie/$tmdbId"
-                    } else {
-                        "$PRIME_ORIGIN/$PRIME_SLUG/tv/$tmdbId/$season/$episode"
-                    },
-                    subLimit = subLimit,
-                    fallbackSubs = { fallbackSubsDeferred.await() },
-                )
-                ProviderKind.LARI -> resolveOnPage(
-                    site = MiroSession.Site.LARI,
-                    provider = provider,
-                    pageUrl = if (isMovie) {
-                        "$LARI_ORIGIN/embed/movie/$tmdbId"
-                    } else {
-                        "$LARI_ORIGIN/embed/tv/$tmdbId?s=$season&e=$episode"
-                    },
-                    subLimit = subLimit,
-                    fallbackSubs = { fallbackSubsDeferred.await() },
-                )
-                ProviderKind.CINEMAOS -> resolveOnPage(
-                    site = MiroSession.Site.CINEMAOS,
-                    provider = provider,
-                    pageUrl = if (isMovie) {
-                        "$CINEMAOS_ORIGIN/player/$tmdbId"
-                    } else {
-                        "$CINEMAOS_ORIGIN/player/$tmdbId?s=$season&e=$episode"
-                    },
-                    subLimit = subLimit,
-                    fallbackSubs = { fallbackSubsDeferred.await() },
-                )
+            try {
+                when (provider.kind) {
+                    ProviderKind.VIDY -> resolveVidyCity(
+                        provider = provider,
+                        tmdbId = tmdbId,
+                        title = title,
+                        year = year,
+                        imdbId = imdbId,
+                        season = season ?: 1,
+                        episode = episode ?: 1,
+                        isMovie = isMovie,
+                        subLimit = subLimit,
+                        fallbackSubs = { fallbackSubsDeferred.await() },
+                    )
+                    ProviderKind.MOVIEBOX -> resolveMovieBox(
+                        tmdbId = tmdbId,
+                        season = season,
+                        episode = episode,
+                        isMovie = isMovie,
+                        fallbackSubs = { fallbackSubsDeferred.await() },
+                    )
+                    ProviderKind.MOVILAX -> resolveMovilax(
+                        tmdbId = tmdbId,
+                        season = season,
+                        episode = episode,
+                        isMovie = isMovie,
+                        subLimit = subLimit,
+                        fallbackSubs = { fallbackSubsDeferred.await() },
+                    )
+                    ProviderKind.BANG -> resolveOnPage(
+                        site = MiroSession.Site.BANG,
+                        provider = provider,
+                        pageUrl = if (isMovie) {
+                            "$BANG_ORIGIN/embed/movie/$tmdbId"
+                        } else {
+                            "$BANG_ORIGIN/embed/tv/$tmdbId/$season/$episode"
+                        },
+                        subLimit = subLimit,
+                        fallbackSubs = { fallbackSubsDeferred.await() },
+                    )
+                    ProviderKind.PRIME -> resolveOnPage(
+                        site = MiroSession.Site.PRIME,
+                        provider = provider,
+                        pageUrl = if (isMovie) {
+                            "$PRIME_ORIGIN/$PRIME_SLUG/movie/$tmdbId"
+                        } else {
+                            "$PRIME_ORIGIN/$PRIME_SLUG/tv/$tmdbId/$season/$episode"
+                        },
+                        subLimit = subLimit,
+                        fallbackSubs = { fallbackSubsDeferred.await() },
+                    )
+                    ProviderKind.LARI -> resolveOnPage(
+                        site = MiroSession.Site.LARI,
+                        provider = provider,
+                        pageUrl = if (isMovie) {
+                            "$LARI_ORIGIN/embed/movie/$tmdbId"
+                        } else {
+                            "$LARI_ORIGIN/embed/tv/$tmdbId?s=$season&e=$episode"
+                        },
+                        subLimit = subLimit,
+                        fallbackSubs = { fallbackSubsDeferred.await() },
+                    )
+                    ProviderKind.CINEMAOS -> resolveOnPage(
+                        site = MiroSession.Site.CINEMAOS,
+                        provider = provider,
+                        pageUrl = if (isMovie) {
+                            "$CINEMAOS_ORIGIN/player/$tmdbId"
+                        } else {
+                            "$CINEMAOS_ORIGIN/player/$tmdbId?s=$season&e=$episode"
+                        },
+                        subLimit = subLimit,
+                        fallbackSubs = { fallbackSubsDeferred.await() },
+                    )
+                }
+            } catch (e: ProviderVerificationRequired) {
+                verificationError.compareAndSet(null, e)
+                throw e
             }
         }
 
+        if (videos.isEmpty()) verificationError.get()?.let { throw it }
         videos.distinctBy { it.videoUrl }
     }
 
@@ -238,12 +246,12 @@ internal class Movir(
         isMovie: Boolean,
     ): VidyResponseDto? {
         val mediaId = tmdbId.toUIntOrNull() ?: return null
-        val encodedTitle = URLEncoder.encode(title.ifBlank { tmdbId }, "UTF-8").replace("+", "%20")
+        val rawTitle = title.ifBlank { tmdbId }
 
         suspend fun attempt(forceRefreshSeed: Boolean): String {
             val seed = getVidySeed(tmdbId, forceRefresh = forceRefreshSeed)
             val url = "$VIDY_API_ORIGIN/${provider.id}/sources".toHttpUrl().newBuilder().apply {
-                addQueryParameter("title", encodedTitle)
+                addQueryParameter("title", rawTitle)
                 addQueryParameter("mediaType", if (isMovie) "movie" else "tv")
                 if (year.isNotBlank()) addQueryParameter("year", year)
                 addQueryParameter("episodeId", episode.toString())
@@ -453,9 +461,13 @@ internal class Movir(
         if (dto.sources.isEmpty()) return emptyList()
 
         val subtitles = fallbackSubs()
-        // Deduplicate upstream duplicates sharing the same origin media URL.
+        // Deduplicate upstream duplicates sharing the same origin media URL and keep English-only slots.
         val unique = dto.sources
-            .filter { !it.url.isNullOrBlank() && it.url.trim().isHttpUrl() }
+            .filter { source ->
+                !source.url.isNullOrBlank() &&
+                    source.url.trim().isHttpUrl() &&
+                    !isNonEnglishMovieBoxSource(source)
+            }
             .distinctBy { it.originalUrl?.trim()?.takeIf { u -> u.isNotEmpty() } ?: it.url!!.trim() }
 
         return unique.parallelCatchingMapNotNull { source ->
@@ -463,13 +475,26 @@ internal class Movir(
             val serverName = source.server?.trim().orEmpty()
             val lowerServer = serverName.lowercase()
             val lowerOrig = source.originalUrl?.lowercase().orEmpty()
+            val lowerOrigPath = lowerOrig.substringBefore('?').substringBefore('#')
+            val lowerPlay = playUrl.lowercase()
+            val lowerPlayPath = lowerPlay.substringBefore('?').substringBefore('#')
 
-            val isMkv = "mkv" in lowerServer || ".mkv" in lowerOrig
-            val isHls = !isMkv && (
-                source.type.equals("hls", ignoreCase = true) ||
-                    ".m3u8" in lowerOrig ||
-                    "/proxy?" in playUrl.lowercase()
+            val explicitHls = ".m3u8" in lowerPlayPath || ".m3u8" in lowerOrigPath
+            val hintMkv = !explicitHls && ("mkv" in lowerServer || ".mkv" in lowerPlayPath || ".mkv" in lowerOrigPath)
+            val ambiguousContainer = !explicitHls && (
+                "/proxy?" in lowerPlay || source.type.equals("hls", ignoreCase = true)
                 )
+            val sniffedContainer = if (ambiguousContainer) {
+                sniffMovieBoxContainer(playUrl, movieBoxMediaHeaders)
+            } else {
+                null
+            }
+            val isMkv = sniffedContainer == "MKV" || (sniffedContainer == null && hintMkv)
+            val isHls = when (sniffedContainer) {
+                "HLS" -> true
+                "MP4", "MKV" -> false
+                else -> explicitHls || (!isMkv && (source.type.equals("hls", ignoreCase = true) || "/proxy?" in lowerPlay))
+            }
             val probeResult = StreamProbe.probe(
                 client = probeClient,
                 url = playUrl,
@@ -512,6 +537,53 @@ internal class Movir(
                 subtitleTracks = subtitles,
             )
         }
+    }
+
+    /**
+     * Sniffs the real container behind ambiguous MovieBox URLs (such as `/proxy?...` endpoints
+     * whose upstream metadata mislabels progressive MP4s as `hls`). Returns `"HLS"`, `"MP4"`,
+     * `"MKV"`, or `null` when inconclusive.
+     */
+    private suspend fun sniffMovieBoxContainer(url: String, requestHeaders: Headers): String? {
+        val sniffHeaders = requestHeaders.newBuilder().set("Range", "bytes=0-31").build()
+        return try {
+            probeClient.newCall(GET(url, sniffHeaders)).await().use { response ->
+                if (!response.isSuccessful) return null
+                val source = response.body.source()
+                source.request(CONTAINER_SNIFF_BYTES)
+                val bytes = source.buffer.readByteArray(minOf(CONTAINER_SNIFF_BYTES, source.buffer.size))
+                val headText = String(bytes, Charsets.UTF_8).trimStart('\uFEFF', ' ', '\r', '\n', '\t')
+                when {
+                    headText.startsWith("#EXTM3U") -> "HLS"
+                    bytes.size >= 8 && String(bytes, 4, 4, Charsets.ISO_8859_1) in MP4_LEADING_BOXES -> "MP4"
+                    bytes.size >= 4 &&
+                        bytes[0] == 0x1A.toByte() &&
+                        bytes[1] == 0x45.toByte() &&
+                        bytes[2] == 0xDF.toByte() &&
+                        bytes[3] == 0xA3.toByte() -> "MKV"
+                    else -> {
+                        val contentType = response.header("Content-Type")?.lowercase().orEmpty()
+                        when {
+                            "mpegurl" in contentType -> "HLS"
+                            "video/mp4" in contentType -> "MP4"
+                            "matroska" in contentType || "webm" in contentType -> "MKV"
+                            else -> null
+                        }
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: IOException) {
+            null
+        }
+    }
+
+    private fun isNonEnglishMovieBoxSource(source: MovieBoxSourceDto): Boolean {
+        val lang = source.language?.trim().orEmpty()
+        if (lang.isNotEmpty()) return isNonEnglishServer(lang)
+        val server = source.server?.trim().orEmpty()
+        return server.isNotEmpty() && isNonEnglishServer(server)
     }
 
     private fun buildMovieBoxLabel(provider: String?, server: String): String {
@@ -593,7 +665,9 @@ internal class Movir(
                 else -> "MP4"
             }
             val hevc = HEVC_PATH_REGEX.containsMatchIn(lower)
-            val labelPrefix = buildMovilaxLabel(source.provider, source.server ?: source.name)
+            val rawServer = source.server ?: source.name
+            val labelPrefix = buildMovilaxLabel(source.provider, rawServer)
+            val language = extractMovilaxLanguage(rawServer)
             val finalUrl = if (isHls) ensureHlsFragment(mediaUrl) else mediaUrl
 
             Video(
@@ -601,7 +675,7 @@ internal class Movir(
                 videoTitle = formatLabel(
                     provider = labelPrefix,
                     quality = quality,
-                    language = null,
+                    language = language,
                     container = container,
                     hevc = hevc,
                     subCount = subtitles.size,
@@ -620,6 +694,20 @@ internal class Movir(
             .replace(MULTI_DOT_SPACE_REGEX, " ")
             .trim(' ', '·', '-', '•')
         return if (clean.isNotEmpty()) "Movilax · $clean" else "Movilax"
+    }
+
+    private fun extractMovilaxLanguage(server: String?): String? {
+        val raw = server ?: return null
+        if ('|' !in raw) return null
+        return raw.substringAfter('|')
+            .replace(MULTI_DOT_SPACE_REGEX, " ")
+            .trim(' ', '·', '-', '•')
+            .takeIf {
+                it.isNotEmpty() &&
+                    !it.equals("English", ignoreCase = true) &&
+                    !it.equals("Original", ignoreCase = true) &&
+                    !it.equals("Multi", ignoreCase = true)
+            }
     }
 
     private fun parseMovilaxSubtitles(items: List<MovilaxSubtitleDto>, subLimit: Int): List<Track> {
@@ -696,9 +784,14 @@ internal class Movir(
                 .apply { if (!cookie.isNullOrBlank()) set("Cookie", cookie) }
                 .build()
 
-            val subtitles = (source.subtitles.ifEmpty { fallbackSubs() })
-                .distinctBy { it.url }
-                .take(subLimit)
+            val subtitles = if (subLimit <= 0) {
+                emptyList()
+            } else {
+                (source.subtitles.ifEmpty { fallbackSubs() })
+                    .distinctBy { it.url }
+                    .sortedByDescending { it.lang.startsWith("en", ignoreCase = true) }
+                    .take(subLimit)
+            }
 
             val namePrefix = listOfNotNull(
                 label,
@@ -735,7 +828,7 @@ internal class Movir(
                     videoNameGen = { variant ->
                         formatLabel(
                             provider = namePrefix,
-                            quality = quality ?: variant.substringBefore(' ').ifBlank { "Auto" },
+                            quality = quality ?: normaliseQuality(variant),
                             language = null,
                             container = "HLS",
                             hevc = HEVC_PATH_REGEX.containsMatchIn(source.url),
@@ -924,6 +1017,8 @@ internal class Movir(
         private const val SEED_MARGIN_MS = 5_000L
         private const val PROBE_TIMEOUT_SECONDS = 8L
         private const val RESOLVE_TIMEOUT_SECONDS = 18L
+        private const val CONTAINER_SNIFF_BYTES = 32L
+        private val MP4_LEADING_BOXES = setOf("ftyp", "styp", "moov", "moof")
 
         private val NO_CACHE = CacheControl.Builder().noCache().noStore().build()
         private val HEVC_PATH_REGEX = Regex("""/(?:h265|hevc)/""", RegexOption.IGNORE_CASE)
@@ -1001,7 +1096,7 @@ internal class Movir(
             MovirProvider("cinemaos", "Cinemaos", ProviderKind.CINEMAOS, note = "MP4 / HLS"),
             MovirProvider("portland", "Portland", ProviderKind.VIDY),
             MovirProvider("austin", "Austin", ProviderKind.VIDY, qualityFilter = "English", defaultEnabled = false, note = "no video when tested"),
-            MovirProvider("dallas", "Dallas", ProviderKind.VIDY),
+            MovirProvider("dallas", "Dallas", ProviderKind.VIDY, defaultEnabled = false, note = "offline upstream"),
             MovirProvider("munich", "Munich", ProviderKind.VIDY, audioLanguage = "German", queryLanguage = "german", defaultEnabled = false, note = "German audio"),
             MovirProvider("berlin", "Berlin", ProviderKind.VIDY, audioLanguage = "German", defaultEnabled = false, note = "German audio"),
             MovirProvider("paris", "Paris", ProviderKind.VIDY, audioLanguage = "French", defaultEnabled = false, note = "French audio"),

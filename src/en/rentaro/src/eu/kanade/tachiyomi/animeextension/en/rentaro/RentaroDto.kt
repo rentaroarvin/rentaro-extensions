@@ -610,10 +610,11 @@ data class HaruPlayerDto(
     val apiToken: String? = null,
     val turnstile: Boolean = false,
     val castGate: Boolean = false,
+    val cstCaptcha: Boolean = false,
     val rateLimited: Boolean = false,
 ) {
     val requiresVerification: Boolean
-        get() = apiToken.isNullOrBlank() && (turnstile || castGate)
+        get() = apiToken.isNullOrBlank() && (turnstile || castGate || cstCaptcha)
 }
 
 /** vidsrc.sh `api.php`. The stream list is sealed in `data.stream_urls`; see [VidSrcCipher]. */

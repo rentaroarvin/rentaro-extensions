@@ -21,15 +21,19 @@ import keiyoushi.utils.addListPreference
 import keiyoushi.utils.addSetPreference
 import keiyoushi.utils.delegate
 import keiyoushi.utils.getPreferencesLazy
-import keiyoushi.utils.parallelCatchingFlatMap
-import keiyoushi.utils.parallelCatchingMapNotNull
 import keiyoushi.utils.parallelMapNotNull
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonString
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.last
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import java.text.SimpleDateFormat
@@ -67,6 +71,10 @@ class Rentaro :
 
     // Fallback to DNS-over-HTTPS only when the device's resolver fails or sinkholes a host.
     private val dohDns by lazy { DohFallbackDns() }
+
+    // TMDB metadata requests get the same fallback, so a sinkholed api.themoviedb.org still resolves.
+    override val client: OkHttpClient by lazy { network.client.newBuilder().dns(dohDns).build() }
+
     private val extractorClient by lazy { client.newBuilder().dns(dohDns).build() }
 
     // Older compatible hosts still keep a separate Cloudflare-aware client.
@@ -109,7 +117,8 @@ class Rentaro :
             } else {
                 listOf("tv", "movie")
             }
-            return types.parallelCatchingMapNotNull { mediaType ->
+            // Either list alone is still a useful page; only fail when every request failed.
+            return types.parallelMapOrThrowIfAllFail { mediaType ->
                 client.newCall(recentlyReleasedRequest(page, mediaType))
                     .awaitSuccess()
                     .use { latestUpdatesParse(it) }
@@ -155,7 +164,7 @@ class Rentaro :
         // The intent filter accepts both schemes, so match both here or an
         // http deep link would fall through to a plain text search.
         if (query.startsWith("https://") || query.startsWith("http://")) {
-            val url = query.toHttpUrl()
+            val url = query.toHttpUrlOrNull() ?: throw Exception("Unsupported url")
             if (url.host !in DEEP_LINK_HOSTS) {
                 throw Exception("Unsupported url")
             }
@@ -409,7 +418,9 @@ class Rentaro :
                     addQueryParameter("vote_count.gte", MIN_VOTES_FOR_RATING_SORT)
                 }
                 RentaroFilters.sortIsByDate(sortIndex) -> {
-                    addQueryParameter("vote_count.gte", MIN_VOTES_FOR_RECENT_SORT)
+                    if (minRating.isBlank()) {
+                        addQueryParameter("vote_count.gte", MIN_VOTES_FOR_RECENT_SORT)
+                    }
                     val dateField = if (isMovie) {
                         "primary_release_date.lte"
                     } else {
@@ -549,6 +560,32 @@ class Rentaro :
         }
     }
 
+    /**
+     * Maps in parallel and keeps whatever succeeded, so one failed request costs only its own
+     * entry. When every request fails the first error is rethrown instead of presenting an empty
+     * result as if there were nothing to show. Cancellation always propagates.
+     */
+    private suspend fun <T, R> Iterable<T>.parallelMapOrThrowIfAllFail(transform: suspend (T) -> R): List<R> {
+        val outcomes = coroutineScope {
+            map { item ->
+                async {
+                    try {
+                        Result.success(transform(item))
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Result.failure(e)
+                    }
+                }
+            }.awaitAll()
+        }
+        val values = outcomes.filter { it.isSuccess }.map { it.getOrThrow() }
+        if (values.isEmpty()) {
+            outcomes.firstNotNullOfOrNull { it.exceptionOrNull() }?.let { throw it }
+        }
+        return values
+    }
+
     // ============================== Episodes ==============================
     override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
         val (type, _) = animeUrlToId(anime)
@@ -563,7 +600,7 @@ class Rentaro :
             val extraDataEncoded = extraData.toJsonString()
             tv.seasons
                 .filter { it.seasonNumber > 0 }
-                .parallelCatchingFlatMap { season ->
+                .parallelMapOrThrowIfAllFail { season ->
                     val seasonUrl = tmdbUrlBuilder().apply {
                         addPathSegment("tv")
                         addPathSegment(tv.id.toString())
@@ -585,6 +622,7 @@ class Rentaro :
                         }
                     }
                 }
+                .flatten()
                 .sortedWith(
                     compareByDescending<SEpisode> {
                         it.scanlator?.substringAfter(" ")?.toIntOrNull()
@@ -740,6 +778,9 @@ class Rentaro :
 
         // Drop server names removed from the catalog; restore defaults
         // if nothing valid remains (catalog pruning happens occasionally).
+        val pendingOptIn = NEW_SERVERS_OPT_IN.filterNot { (key, _) -> getBoolean(key, false) }
+        val pendingOptOut = WITHDRAWN_SERVERS_OPT_OUT
+            .filterNot { (key, _) -> getBoolean(key, false) }
         val storedServers = getStringSet(PREF_SERVERS_KEY, null)
         if (storedServers != null) {
             val knownServers = RentaroExtractor.SERVER_DISPLAY_NAMES.toSet()
@@ -747,13 +788,10 @@ class Rentaro :
             // Pruning alone can only shrink the set, so newly added servers
             // would stay switched off forever on an existing install. Opt those
             // in once, tracked by key so it happens exactly one time each.
-            val pendingOptIn = NEW_SERVERS_OPT_IN.filterNot { (key, _) -> getBoolean(key, false) }
             val added = pendingOptIn.flatMap { (_, names) -> names }.filter { it in knownServers }
             // Conversely, a server force-enabled by an earlier version cannot be
             // pruned once it turns out to be broken, because the name is still
             // valid. Withdraw those once, on the same one-shot basis.
-            val pendingOptOut = WITHDRAWN_SERVERS_OPT_OUT
-                .filterNot { (key, _) -> getBoolean(key, false) }
             val removed = pendingOptOut.flatMap { (_, names) -> names }.toSet()
             val healed = (validServers + added - removed).ifEmpty { PREF_SERVERS_DEFAULT }
 
@@ -764,6 +802,13 @@ class Rentaro :
                     pendingOptOut.forEach { (key, _) -> putBoolean(key, true) }
                 }.apply()
             }
+        } else if (pendingOptIn.isNotEmpty() || pendingOptOut.isNotEmpty()) {
+            // Fresh installs already default to PREF_SERVERS_DEFAULT; spend current
+            // migration markers so the user's first opt-out is not undone on restart.
+            edit().apply {
+                pendingOptIn.forEach { (key, _) -> putBoolean(key, true) }
+                pendingOptOut.forEach { (key, _) -> putBoolean(key, true) }
+            }.apply()
         }
 
         // The Art provider default was first derived from how many probe titles
@@ -878,6 +923,48 @@ class Rentaro :
                     putStringSet(PREF_MIRO_PROVIDERS_KEY, prunedMiro)
                 }
                 putBoolean(PREF_PROVIDERS_REFRESH_20261218_KEY, true)
+            }.apply()
+        }
+
+        // 19 December 2026: prune Art/Nitro once from existing installs now that it is off by
+        // default; later manual re-enables are preserved because the marker is set once.
+        if (!getBoolean(PREF_NITRO_PRUNE_20261219_KEY, false)) {
+            val storedArt = getStringSet(PREF_NEXUS_PROVIDERS_KEY, null)
+            edit().apply {
+                if (storedArt != null && "nitro" in storedArt) {
+                    val prunedArt = (storedArt - "nitro")
+                        .ifEmpty { RentaroExtractor.NEXUS_PROVIDER_DEFAULT }
+                    putStringSet(PREF_NEXUS_PROVIDERS_KEY, prunedArt)
+                }
+                putBoolean(PREF_NITRO_PRUNE_20261219_KEY, true)
+            }.apply()
+        }
+
+        // 19 December 2026: prune newly offline CineJoy servers (e.g. Polaris) once on upgraded
+        // installs while leaving null, intentional empty sets, and later manual opt-ins untouched.
+        if (!getBoolean(PREF_CINEJOY_OFFLINE_PRUNE_20261219_KEY, false)) {
+            val storedCineJoy = getStringSet(PREF_CINEJOY_SERVERS_KEY, null)
+            edit().apply {
+                if (storedCineJoy != null && storedCineJoy.any { it in RentaroExtractor.CINEJOY_OFFLINE_SERVERS }) {
+                    val pruned = (storedCineJoy - RentaroExtractor.CINEJOY_OFFLINE_SERVERS)
+                        .ifEmpty { RentaroExtractor.CINEJOY_SERVER_DEFAULT }
+                    putStringSet(PREF_CINEJOY_SERVERS_KEY, pruned)
+                }
+                putBoolean(PREF_CINEJOY_OFFLINE_PRUNE_20261219_KEY, true)
+            }.apply()
+        }
+
+        // 19 December 2026: prune Miro/Dallas once from existing installs now that it is off by
+        // default; later manual re-enables are preserved because the marker is set once.
+        if (!getBoolean(PREF_MIRO_DALLAS_PRUNE_20261219_KEY, false)) {
+            val storedMiro = getStringSet(PREF_MIRO_PROVIDERS_KEY, null)
+            edit().apply {
+                if (storedMiro != null && "dallas" in storedMiro) {
+                    val prunedMiro = (storedMiro - "dallas")
+                        .ifEmpty { RentaroExtractor.MIRO_PROVIDER_DEFAULT }
+                    putStringSet(PREF_MIRO_PROVIDERS_KEY, prunedMiro)
+                }
+                putBoolean(PREF_MIRO_DALLAS_PRUNE_20261219_KEY, true)
             }.apply()
         }
 
@@ -1157,6 +1244,15 @@ class Rentaro :
 
         /** One-shot pruning of non-playing Art scrapers and dead Miro/Austin (18 Dec 2026). */
         private const val PREF_PROVIDERS_REFRESH_20261218_KEY = "pref_providers_refresh_20261218"
+
+        /** One-shot pruning of Art/Nitro after removing it from the default set (19 Dec 2026). */
+        private const val PREF_NITRO_PRUNE_20261219_KEY = "pref_nitro_prune_20261219"
+
+        /** One-shot pruning of newly offline CineJoy servers (e.g. Polaris) (19 Dec 2026). */
+        private const val PREF_CINEJOY_OFFLINE_PRUNE_20261219_KEY = "pref_cinejoy_offline_prune_20261219"
+
+        /** One-shot pruning of Miro/Dallas after removing it from the default set (19 Dec 2026). */
+        private const val PREF_MIRO_DALLAS_PRUNE_20261219_KEY = "pref_miro_dallas_prune_20261219"
 
         /**
          * One-shot marker for resetting the Art provider selection to the
