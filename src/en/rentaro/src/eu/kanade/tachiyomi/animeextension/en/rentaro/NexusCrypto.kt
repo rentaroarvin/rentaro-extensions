@@ -28,12 +28,12 @@ internal object NexusCrypto {
      * Passphrase used by the site's own client, a hex string literal in the
      * lazily loaded player chunk (the one calling `AES.encrypt`).
      *
-     * Updated from the public embedded player on 27 November 2026. The
+     * Updated from the public embedded player on 19 December 2026. The
      * servers call still answers 200 to a request sealed with a stale key, so
      * the rotation shows only as every response failing to decrypt, which
      * left Art returning nothing.
      */
-    private const val PASSPHRASE = "38c8cd65d781936f4b9fe1fd985234fd7335699855051abf76ea3493bcfc0120"
+    private const val PASSPHRASE = "ade88f5cd26319282b1500491a38a7c47af208c642a20c5966f009a7e7c66eb0"
 
     private const val SALT_MAGIC = "Salted__"
     private const val SALT_SIZE = 8

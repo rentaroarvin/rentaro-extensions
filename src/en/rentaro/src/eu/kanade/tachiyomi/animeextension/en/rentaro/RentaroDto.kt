@@ -220,7 +220,21 @@ data class NexusServerDto(
     val name: String? = null,
     // The value the /api/sources call expects as its `provider`.
     val scraper: String? = null,
-)
+    val enabled: Boolean? = null,
+    val disabled: Boolean? = null,
+    @SerialName("isDisable")
+    val isDisabled: Boolean? = null,
+    @SerialName("web_support")
+    val webSupport: Boolean? = null,
+    @SerialName("dl_support")
+    val downloadSupport: Boolean? = null,
+) {
+    // Download-only hub providers are usable natively even when the site's web player hides them.
+    // Missing capability fields remain compatible with older catalogue responses.
+    val isAvailable: Boolean
+        get() = enabled != false && disabled != true && isDisabled != true &&
+            (webSupport != false || downloadSupport == true)
+}
 
 @Serializable
 data class NexusSourcesDto(

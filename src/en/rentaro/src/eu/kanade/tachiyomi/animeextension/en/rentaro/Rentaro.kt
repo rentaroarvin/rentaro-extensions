@@ -914,6 +914,23 @@ class Rentaro :
             }.apply()
         }
 
+        // Remove retired Art scraper names once without resetting valid manual selections.
+        // An intentionally empty selection stays empty; a selection made solely of retired
+        // names falls back to the current defaults rather than leaving Art unusable.
+        if (!getBoolean(PREF_NEXUS_CATALOGUE_20261219_KEY, false)) {
+            val stored = getStringSet(PREF_NEXUS_PROVIDERS_KEY, null)
+            edit().apply {
+                if (!stored.isNullOrEmpty()) {
+                    val known = RentaroExtractor.nexusProviderValues().toSet()
+                    putStringSet(
+                        PREF_NEXUS_PROVIDERS_KEY,
+                        stored.intersect(known).ifEmpty { RentaroExtractor.NEXUS_PROVIDER_DEFAULT },
+                    )
+                }
+                putBoolean(PREF_NEXUS_CATALOGUE_20261219_KEY, true)
+            }.apply()
+        }
+
         // Miro's December 2026 catalogue: English providers only are on by default. Reset once
         // so existing installs get that default; later manual choices are left alone.
         if (!getBoolean(PREF_MIRO_ENGLISH_DEFAULT_KEY, false)) {
@@ -1306,6 +1323,9 @@ class Rentaro :
 
         /** One-shot sync of stored Art selections with the 6 December 2026 backend catalogue. */
         private const val PREF_NEXUS_CATALOGUE_20261206_KEY = "pref_nexus_catalogue_20261206"
+
+        /** One-shot pruning of Art scraper names withdrawn from the December 19 inventory. */
+        private const val PREF_NEXUS_CATALOGUE_20261219_KEY = "pref_nexus_catalogue_20261219_v30"
 
         /** Legacy Wave migration marker, cleared with the removed nested setting. */
         private const val PREF_VIDFAST_SERVERS_RESET_KEY = "pref_vidfast_servers_bravo_v1"

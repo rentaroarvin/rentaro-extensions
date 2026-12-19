@@ -3645,7 +3645,10 @@ class RentaroExtractor(
         put("type", type)
         put("season", seasonId)
         put("episode", episodeId)
-        if (provider != null) put("provider", provider)
+        if (provider != null) {
+            put("provider", provider)
+            put("ex_lang", false)
+        }
         put("_req_ts", System.currentTimeMillis())
         put("_req_salt", randomSalt())
     }.toString()
@@ -3687,10 +3690,12 @@ class RentaroExtractor(
             .bodyString()
 
         val envelope = nexusJson.decodeFromString<NexusEnvelopeDto>(serversBody)
-        val serversJson = NexusCrypto.decode(envelope.hash ?: return emptyList())
-            ?: return emptyList()
+        val serversJson = envelope.hash?.let(NexusCrypto::decode)
+            ?: throw ProviderUnavailable(
+                "$NEXUS_NAME returned an unreadable API response. Update Rentaro or try again later.",
+            )
         val servers = nexusJson.decodeFromString<NexusServersDto>(serversJson).servers
-            .filter { it.scraper != null && it.scraper in enabledProviders }
+            .filter { it.isAvailable && it.scraper != null && it.scraper in enabledProviders }
         if (servers.isEmpty()) return emptyList()
 
         // Every scraper proxies a different upstream site, so one being down or
@@ -5190,28 +5195,30 @@ class RentaroExtractor(
          * The active scrapers offered for the Nexus backend, each a separate upstream
          * site reached by its own request.
          *
-         * Updated on 6 December 2026 against the live `/api/servers` inventory and media-byte
-         * probes across movies, TV series and anime. Dead and retired scrapers were removed;
-         * blocked/auth-gated scrapers remain selectable off by default with a status note.
+         * Updated against the 19 December 2026 inventory. Retired scrapers and providers with
+         * neither web nor download support are omitted. Newly advertised but non-playing
+         * providers remain opt-in; an upstream "online" flag alone is not playback evidence.
          */
         val NEXUS_PROVIDERS = listOf(
-            NexusProvider("castle", "CastVid", 4),
             NexusProvider("mahalala", "Mahalala", 4),
-            NexusProvider("icemango", "Icemango", 3),
+            NexusProvider("watchout", "Multi-bill", 0),
+            NexusProvider("castle", "CastVid", 4),
             NexusProvider("nitro", "Nitro", 4),
+            NexusProvider("awsind", "AwsPly", 2),
             NexusProvider("streamflix", "StremFx", 4),
             NexusProvider("purstream", "PureWave", 4),
+            NexusProvider("vixolity", "Vixo", 0),
+            NexusProvider("stvv", "Stvvid", 0),
             NexusProvider("k4khdhub", "4k-Hub", 4),
             NexusProvider("k4khdhub-direct", "4k-Hublink", 4),
             NexusProvider("moviesdrive", "MD-4K", 4),
             NexusProvider("hdhub4u-direct", "4k-bkl", 3),
             NexusProvider("hdhub4u", "4k-bk", 2),
-            NexusProvider("ophim", "Ophm", 3),
-            NexusProvider("awsind", "AwsPly", 2),
-            // Blocked / auth-gated providers kept selectable off by default.
-            NexusProvider("vixolity", "Vixo", 0),
+            NexusProvider("filmyfly", "FlyVid", 0),
+            NexusProvider("filmyfly-direct", "FlyVid Direct", 0),
             NexusProvider("movone", "MovOne", 0),
             NexusProvider("showbox-online", "Xuhd", 0),
+            NexusProvider("zoko", "ZokoAnime", 0),
         )
 
         /** Hub scrapers are enabled by default, but their mirrors can hit host quota limits. */
@@ -5228,23 +5235,28 @@ class RentaroExtractor(
         /** Scrapers serving dead PNG placeholders, 404s, or PNG/BMP-wrapped TS segments when tested. */
         private val NEXUS_BROKEN_SEGMENTS = setOf("nitro")
 
-        /** Scrapers that returned no sources across all 5 test categories on 18 December 2026. */
+        /** No sources in their latest checks; kept opt-in in case the upstream recovers. */
         private val NEXUS_NO_VIDEO = setOf(
-            "icemango",
             "moviesdrive",
             "hdhub4u-direct",
             "hdhub4u",
-            "ophim",
-            "awsind",
+            "stvv",
+            "filmyfly",
+            "filmyfly-direct",
+            "zoko",
         )
 
+        /** Multi-bill returns URLs, but both sampled movie/episode hosts failed DNS resolution. */
+        private val NEXUS_SOURCE_DNS_UNAVAILABLE = setOf("watchout")
+
         /**
-         * Scrapers that resolve real sources but whose upstream refuses playback (HTTP 403/502).
+         * Scrapers that resolve source URLs whose upstream media is unavailable (HTTP 403/404/502).
          *
          * Vixo (vixolity) returns worker HLS URLs for every probed title, but its upstream
          * `ha.vixolity.com` currently answers 403 (worker 502), checked 6 December 2026.
+         * AwsPly (awsind) returns HLS URLs whose media answered 404 on 19 December 2026.
          */
-        private val NEXUS_UPSTREAM_BLOCKED = setOf("vixolity")
+        private val NEXUS_UPSTREAM_BLOCKED = setOf("vixolity", "awsind")
 
         /**
          * Scrapers whose file host sits behind a Cloudflare browser challenge, which a player
@@ -5269,7 +5281,8 @@ class RentaroExtractor(
                 provider.scraper in NEXUS_HUB_PROVIDERS -> " - quota / host blocked when tested"
                 provider.scraper in NEXUS_PROVIDER_DEFAULT -> ""
                 provider.scraper in NEXUS_NO_VIDEO -> " - no video when tested"
-                provider.scraper in NEXUS_UPSTREAM_BLOCKED -> " - host refuses playback"
+                provider.scraper in NEXUS_SOURCE_DNS_UNAVAILABLE -> " - source DNS unavailable when tested"
+                provider.scraper in NEXUS_UPSTREAM_BLOCKED -> " - source host unavailable when tested"
                 provider.scraper in NEXUS_BROKEN_SEGMENTS -> " - invalid or wrapped segments when tested"
                 provider.scraper in NEXUS_CHALLENGE_REQUIRED -> " - challenge required"
                 provider.scraper in NEXUS_COOKIE_REQUIRED -> " - needs a Febbox login"
