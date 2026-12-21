@@ -3669,14 +3669,17 @@ class RentaroExtractor(
         episodeId: String,
         isMovie: Boolean,
         enabledProviders: Set<String>,
+        retried: Boolean = false,
     ): List<Video> {
         if (enabledProviders.isEmpty()) return emptyList()
 
         val tmdbInt = tmdbId.toIntOrNull() ?: return emptyList()
         val type = if (isMovie) "movie" else "tv"
+        val cryptoConfig = NexusCrypto.currentConfig()
 
         val serversQuery = NexusCrypto.encode(
             nexusPayload(tmdbInt, imdbId, type, seasonId, episodeId),
+            cryptoConfig,
         )
 
         val nexusHeaders = headers.newBuilder()
@@ -3690,10 +3693,25 @@ class RentaroExtractor(
             .bodyString()
 
         val envelope = nexusJson.decodeFromString<NexusEnvelopeDto>(serversBody)
-        val serversJson = envelope.hash?.let(NexusCrypto::decode)
-            ?: throw ProviderUnavailable(
+        val serversJson = envelope.hash?.let { NexusCrypto.decode(it, cryptoConfig) }
+        if (serversJson == null) {
+            if (!retried &&
+                NexusCrypto.refresh(client, NEXUS_ORIGIN, nexusHeaders, tmdbInt, isMovie, cryptoConfig)
+            ) {
+                return nexusVideos(
+                    tmdbId,
+                    imdbId,
+                    seasonId,
+                    episodeId,
+                    isMovie,
+                    enabledProviders,
+                    retried = true,
+                )
+            }
+            throw ProviderUnavailable(
                 "$NEXUS_NAME returned an unreadable API response. Update Rentaro or try again later.",
             )
+        }
         val servers = nexusJson.decodeFromString<NexusServersDto>(serversJson).servers
             .filter { it.isAvailable && it.scraper != null && it.scraper in enabledProviders }
         if (servers.isEmpty()) return emptyList()
@@ -3721,12 +3739,15 @@ class RentaroExtractor(
         seasonId: String,
         episodeId: String,
         nexusHeaders: Headers,
+        retried: Boolean = false,
     ): List<Video> {
         val provider = server.scraper ?: return emptyList()
         val serverName = server.name ?: provider
+        val cryptoConfig = NexusCrypto.currentConfig()
 
         val sourcesQuery = NexusCrypto.encode(
             nexusPayload(tmdbId, imdbId, type, seasonId, episodeId, provider),
+            cryptoConfig,
         )
         val sourcesUrl = "$NEXUS_API_BASE/api/sources?q=${URLEncoder.encode(sourcesQuery, "UTF-8")}"
 
@@ -3735,8 +3756,32 @@ class RentaroExtractor(
             .bodyString()
 
         val srcEnvelope = nexusJson.decodeFromString<NexusEnvelopeDto>(sourcesBody)
-        val srcJson = NexusCrypto.decode(srcEnvelope.hash ?: return emptyList())
-            ?: return emptyList()
+        val srcHash = srcEnvelope.hash ?: return emptyList()
+        val srcJson = NexusCrypto.decode(srcHash, cryptoConfig)
+        if (srcJson == null) {
+            if (!retried &&
+                NexusCrypto.refresh(
+                    client,
+                    NEXUS_ORIGIN,
+                    nexusHeaders,
+                    tmdbId,
+                    type == "movie",
+                    cryptoConfig,
+                )
+            ) {
+                return nexusSourcesForServer(
+                    server,
+                    tmdbId,
+                    imdbId,
+                    type,
+                    seasonId,
+                    episodeId,
+                    nexusHeaders,
+                    retried = true,
+                )
+            }
+            return emptyList()
+        }
         val sourcesDto = nexusJson.decodeFromString<NexusSourcesDto>(srcJson)
 
         // A provider with no match reports it here rather than by status code.
