@@ -9,7 +9,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.Headers
 import okhttp3.OkHttpClient
+import java.io.ByteArrayOutputStream
 import java.math.BigInteger
+import java.net.URI
 import java.security.MessageDigest
 import java.security.SecureRandom
 
@@ -21,32 +23,103 @@ import java.security.SecureRandom
  *     "<version>." ++ base64url_nopad( nonce(24) ++ ciphertext ++ tag(16) )
  *
  * using XChaCha20-Poly1305-IETF (RFC 8439 + draft-irtf-cfrg-xchacha) with the
- * route-token AAD (`"nxsha-route-token:v7"`). The 32-byte key is stored inside
- * a small WASM helper embedded in the player's lazy Turbopack JS chunk.
+ * route-token AAD (`"nxsha-route-token:v8"`). Current builds serve the cipher
+ * as a standalone `.wasm` module loaded from a lazy Turbopack JS chunk.
  *
- * Implemented in pure Kotlin so it works on all Android API levels (minSdk 21)
- * with no extra dependencies. If decoding fails (e.g. after a key or version
- * rotation), [refresh] fetches the live player chunk, extracts the current
- * version/AAD/key under a [Mutex] with cooldown, and retries once.
+ * Uses a pure-Kotlin XChaCha20-Poly1305 fast path by default (Android minSdk 21,
+ * zero startup overhead, no extra dependencies). If decoding fails after an
+ * upstream rotation, [refresh] dynamically discovers the live loader chunk,
+ * downloads the `.wasm` module (capped at [MAX_WASM_BYTES]), binds its CSPRNG
+ * import and string wrapper exports without hardcoding minified names, and
+ * executes it inside the sandboxed [NexusWasm] interpreter. Also retains a
+ * fallback parser for legacy inline-WASM libsodium chunks (`v7`-style).
  */
 internal object NexusCrypto {
 
-    internal class KeyConfig(
+    internal sealed class KeyConfig {
+        abstract fun sameAs(other: KeyConfig): Boolean
+    }
+
+    internal class StaticConfig(
         val version: String,
         val aad: ByteArray,
         val key: ByteArray,
-    ) {
-        fun sameAs(other: KeyConfig): Boolean = version == other.version &&
+    ) : KeyConfig() {
+        override fun sameAs(other: KeyConfig): Boolean = other is StaticConfig &&
+            version == other.version &&
             aad.contentEquals(other.aad) &&
             key.contentEquals(other.key)
     }
 
-    // Updated from live web.nxsha.app chunk 25vnk8-st5vpr.js (module 41159) on 21 Dec 2026.
-    // Earlier versions used CryptoJS AES-256-CBC ("Salted__"); the backend switched to v7
-    // XChaCha20-Poly1305-IETF while still answering HTTP 200 to stale/missing ?q= tokens.
-    private const val DEFAULT_VERSION = "v7"
-    private const val DEFAULT_AAD = "nxsha-route-token:v7"
-    private const val DEFAULT_KEY_HEX = "de3babd9b742b41c5853aadb57add8e47b0d22e03b57e6f1634db2b77a402cef"
+    internal class WasmConfig(
+        val wasmPath: String,
+        val sha256: String,
+        val codec: LiveWasmCodec,
+    ) : KeyConfig() {
+        override fun sameAs(other: KeyConfig): Boolean = other is WasmConfig && sha256 == other.sha256
+    }
+
+    internal class LiveWasmCodec(
+        private val wasm: NexusWasm,
+        private val allocFn: String,
+        private val encodeFn: String,
+        private val decodeFn: String,
+        private val outLenFn: String,
+        private val freeFn: String,
+    ) {
+        fun encode(json: String): String = try {
+            invokeString(encodeFn, json).orEmpty()
+        } catch (_: NexusWasm.WasmTrap) {
+            ""
+        }
+
+        fun decode(payload: String): String? = if (payload.isEmpty()) {
+            null
+        } else {
+            try {
+                invokeString(decodeFn, payload)
+            } catch (_: NexusWasm.WasmTrap) {
+                null
+            }
+        }
+
+        private fun invokeString(fnName: String, input: String): String? = wasm.withLock {
+            val inBytes = input.toByteArray(Charsets.UTF_8)
+            val inPtr = call(allocFn, inBytes.size)
+            if (inPtr == 0 && inBytes.isNotEmpty()) return@withLock null
+            var outPtr = 0
+            var outLen = 0
+            try {
+                writeBytes(inPtr, inBytes)
+                outPtr = call(fnName, inPtr, inBytes.size)
+                outLen = call(outLenFn)
+                if (outPtr == 0 || outLen <= 0) return@withLock null
+                String(readBytes(outPtr, outLen), Charsets.UTF_8)
+            } finally {
+                call(freeFn, inPtr, inBytes.size)
+                if (outPtr != 0 && outLen >= 0) call(freeFn, outPtr, outLen)
+            }
+        }
+    }
+
+    private class WasmGlue(
+        val wasmPath: String,
+        val csprngModule: String,
+        val csprngName: String,
+        val allocFn: String,
+        val encodeFn: String,
+        val decodeFn: String,
+        val outLenFn: String,
+        val freeFn: String,
+    )
+
+    // Updated from live web.nxsha.app chunk 2w8iqhths941a.js + /k7v2m9qx.wasm (21 Dec 2026).
+    // Earlier versions used CryptoJS AES-256-CBC and then inline libsodium WASM (v7);
+    // the backend now uses standalone WASM v8 XChaCha20-Poly1305-IETF while still
+    // answering HTTP 200 to stale/missing ?q= tokens.
+    private const val DEFAULT_VERSION = "v8"
+    private const val DEFAULT_AAD = "nxsha-route-token:v8"
+    private const val DEFAULT_KEY_HEX = "cc83d7f7d3bdf7f6dc36bfa194d93813efcc8c61411896f9dd2bf6c190e707d9"
 
     private const val KEY_SIZE = 32
     private const val NONCE_SIZE = 24
@@ -54,6 +127,8 @@ internal object NexusCrypto {
     private const val BLOCK_SIZE = 64
     private const val REFRESH_COOLDOWN_MS = 60_000L
     private const val MAX_CHUNKS_TO_SCAN = 20
+    private const val MAX_WASM_BYTES = 512 * 1024
+    private const val PROBE_JSON = """{"tmdbId":1,"type":"movie","season":"1","episode":"1"}"""
 
     private val TWO = BigInteger.valueOf(2)
     private val POLY_P = TWO.pow(130).subtract(BigInteger.valueOf(5))
@@ -64,16 +139,29 @@ internal object NexusCrypto {
 
     private val CHUNK_PATH_REGEX = Regex("""/_next/static/chunks/[A-Za-z0-9_.-]+\.js""")
     private val LAZY_CHUNK_REF_REGEX = Regex("""static/chunks/([A-Za-z0-9_.-]+\.js)""")
+
+    // Dynamic standalone WASM loader patterns (avoids hardcoding minified names).
+    private const val WASM_MARKER = "WebAssembly.instantiate"
+    private val WASM_FETCH_REGEX = Regex("""fetch\(\s*["']([^"']+\.wasm(?:\?[^"']*)?)["']""")
+    private val WASM_PATH_FALLBACK_REGEX = Regex("""["'](/[A-Za-z0-9_./-]+\.wasm(?:\?[^"']*)?)["']""")
+    private val WASM_IMPORT_REGEX = Regex(
+        """WebAssembly\.instantiate\s*\([^,]+,\s*\{\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*:\s*\{""" +
+            """\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\(|:\s*(?:function|\())""",
+    )
+    private val WASM_EXPORTS_REGEX = Regex("""\b([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*[A-Za-z_$][A-Za-z0-9_$]*\.exports\b""")
+    private val FINALLY_BLOCK_REGEX = Regex("""finally\s*\{([^}]+)\}""")
+
+    // Legacy v7 inline-WASM libsodium chunk patterns.
     private val VERSION_CHARS_REGEX = Regex("""=String\.fromCharCode\(([0-9,\s]+)\)""")
     private val AAD_CHARS_REGEX = Regex("""from_string\(String\.fromCharCode\(([0-9,\s]+)\)\)""")
     private val WASM_B64_REGEX = Regex("""atob\("([A-Za-z0-9+/=]{80,512})"\)""")
-    private val CODEC_MARKER = "crypto_aead_xchacha20poly1305_ietf_decrypt"
+    private const val LEGACY_CODEC_MARKER = "crypto_aead_xchacha20poly1305_ietf_decrypt"
     private val VERSION_REGEX = Regex("""v\d+""")
 
     private val secureRandom by lazy { SecureRandom() }
     private val refreshLock = Mutex()
 
-    private val defaultConfig = KeyConfig(
+    private val defaultConfig: KeyConfig = StaticConfig(
         version = DEFAULT_VERSION,
         aad = DEFAULT_AAD.toByteArray(Charsets.UTF_8),
         key = hexToBytes(DEFAULT_KEY_HEX),
@@ -88,7 +176,18 @@ internal object NexusCrypto {
     fun currentConfig(): KeyConfig = activeConfig
 
     /** Encrypts [json] into the `<version>.<base64url>` form expected by `?q=`. */
-    fun encode(json: String, config: KeyConfig = activeConfig): String {
+    fun encode(json: String, config: KeyConfig = activeConfig): String = when (config) {
+        is WasmConfig -> config.codec.encode(json)
+        is StaticConfig -> encodeStatic(json, config)
+    }
+
+    /** Decrypts a `<version>.<base64url>` `_hash` string back to JSON, or null if unreadable. */
+    fun decode(payload: String, config: KeyConfig = activeConfig): String? = when (config) {
+        is WasmConfig -> config.codec.decode(payload)
+        is StaticConfig -> decodeStatic(payload, config)
+    }
+
+    private fun encodeStatic(json: String, config: StaticConfig): String {
         val plaintext = json.toByteArray(Charsets.UTF_8)
         val nonce = ByteArray(NONCE_SIZE).also(secureRandom::nextBytes)
         val subkey = hChaCha20(config.key, nonce, 0)
@@ -107,8 +206,7 @@ internal object NexusCrypto {
         return "${config.version}.$encoded"
     }
 
-    /** Decrypts a `<version>.<base64url>` `_hash` string back to JSON, or null if unreadable. */
-    fun decode(payload: String, config: KeyConfig = activeConfig): String? = runCatching {
+    private fun decodeStatic(payload: String, config: StaticConfig): String? = runCatching {
         val parts = payload.split('.')
         if (parts.size != 2 || parts[0] != config.version || parts[1].isEmpty()) return@runCatching null
 
@@ -197,8 +295,29 @@ internal object NexusCrypto {
                 continue
             }
 
-            if (CODEC_MARKER in js) {
-                parseConfigFromChunk(js)?.let { return it }
+            if (WASM_MARKER in js) {
+                val glue = parseWasmGlue(js)
+                if (glue != null) {
+                    val wasmUrl = resolveSameOriginWasmUrl(base, glue.wasmPath)
+                    if (wasmUrl != null) {
+                        val wasmBytes = try {
+                            fetchWasmBytes(client, wasmUrl, headers)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: ProviderVerificationRequired) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (wasmBytes != null) {
+                            buildWasmConfig(glue, wasmBytes)?.let { return it }
+                        }
+                    }
+                }
+            }
+
+            if (LEGACY_CODEC_MARKER in js) {
+                parseLegacyConfigFromChunk(js)?.let { return it }
             }
 
             for (ref in LAZY_CHUNK_REF_REGEX.findAll(js)) {
@@ -211,8 +330,148 @@ internal object NexusCrypto {
         return null
     }
 
-    private fun parseConfigFromChunk(js: String): KeyConfig? {
-        val markerIdx = js.indexOf(CODEC_MARKER)
+    private fun parseWasmGlue(js: String): WasmGlue? {
+        var searchFrom = 0
+        while (searchFrom < js.length) {
+            val markerIdx = js.indexOf(WASM_MARKER, searchFrom)
+            if (markerIdx < 0) return null
+            searchFrom = markerIdx + WASM_MARKER.length
+
+            val winStart = (markerIdx - 1000).coerceAtLeast(0)
+            val winEnd = (markerIdx + 1800).coerceAtMost(js.length)
+            val window = js.substring(winStart, winEnd)
+            val afterInstantiate = js.substring(markerIdx, winEnd)
+            if ("getRandomValues" !in afterInstantiate) continue
+
+            val wasmPath = WASM_FETCH_REGEX.find(window)?.groupValues?.get(1)
+                ?: WASM_PATH_FALLBACK_REGEX.find(window)?.groupValues?.get(1)
+                ?: continue
+            val impMatch = WASM_IMPORT_REGEX.find(afterInstantiate) ?: continue
+            val csprngModule = impMatch.groupValues[1]
+            val csprngName = impMatch.groupValues[2]
+
+            val exportsVar = WASM_EXPORTS_REGEX.find(afterInstantiate)?.groupValues?.get(1) ?: continue
+            val exp = Regex.escape(exportsVar)
+            val ident = """[A-Za-z_$][A-Za-z0-9_$]*"""
+
+            val allocFn = Regex("""=\s*$exp\.($ident)\(\s*$ident\.length\s*\)""")
+                .find(afterInstantiate)?.groupValues?.get(1) ?: continue
+            val outLenFn = Regex("""=\s*$exp\.($ident)\(\s*\)""")
+                .find(afterInstantiate)?.groupValues?.get(1) ?: continue
+            val finallyBody = FINALLY_BLOCK_REGEX.find(afterInstantiate)?.groupValues?.get(1) ?: continue
+            val freeCalls = Regex("""$exp\.($ident)\(""").findAll(finallyBody)
+                .map { it.groupValues[1] }
+                .distinct()
+                .toList()
+            val freeFn = freeCalls.singleOrNull() ?: continue
+
+            val wrapFn = Regex("""function\s+($ident)\s*\([^)]*\)\s*\{[^}]*$exp\.${Regex.escape(allocFn)}\(""")
+                .find(afterInstantiate)?.groupValues?.get(1)
+                ?: Regex("""(?:const|let|var)\s+($ident)\s*=\s*\([^)]*\)\s*=>\s*\{[^}]*$exp\.${Regex.escape(allocFn)}\(""")
+                    .find(afterInstantiate)?.groupValues?.get(1)
+                ?: continue
+            val wrap = Regex.escape(wrapFn)
+
+            val decodeFn = Regex("""\b$wrap\s*\(\s*$exp\.($ident)\s*,[^)]{1,40}\)[\s\S]{0,120}JSON\.parse""")
+                .find(afterInstantiate)?.groupValues?.get(1) ?: continue
+            val encodeFn = Regex("""\b$wrap\s*\(\s*$exp\.($ident)\s*,\s*JSON\.stringify\(""")
+                .find(afterInstantiate)?.groupValues?.get(1) ?: continue
+
+            if (setOf(allocFn, outLenFn, freeFn, decodeFn, encodeFn).size != 5) continue
+
+            return WasmGlue(
+                wasmPath = wasmPath,
+                csprngModule = csprngModule,
+                csprngName = csprngName,
+                allocFn = allocFn,
+                encodeFn = encodeFn,
+                decodeFn = decodeFn,
+                outLenFn = outLenFn,
+                freeFn = freeFn,
+            )
+        }
+        return null
+    }
+
+    private fun resolveSameOriginWasmUrl(base: String, rawPath: String): String? = runCatching {
+        val baseUri = URI(base)
+        val resolved = baseUri.resolve(rawPath)
+        val scheme = resolved.scheme?.lowercase() ?: return@runCatching null
+        if (scheme != "https" && scheme != "http") return@runCatching null
+        if (!scheme.equals(baseUri.scheme, ignoreCase = true)) return@runCatching null
+        if (!resolved.host.equals(baseUri.host, ignoreCase = true)) return@runCatching null
+        if (resolved.port != baseUri.port) return@runCatching null
+        resolved.toString()
+    }.getOrNull()
+
+    private suspend fun fetchWasmBytes(client: OkHttpClient, wasmUrl: String, headers: Headers): ByteArray? = client.newCall(GET(wasmUrl, headers)).awaitSuccess().use { response ->
+        val body = response.body
+        val declaredLen = body.contentLength()
+        if (declaredLen > MAX_WASM_BYTES) return@use null
+        body.byteStream().use { input ->
+            val out = ByteArrayOutputStream(if (declaredLen in 1..MAX_WASM_BYTES) declaredLen.toInt() else 64 * 1024)
+            val buf = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val read = input.read(buf)
+                if (read < 0) break
+                total += read
+                if (total > MAX_WASM_BYTES) return@use null
+                out.write(buf, 0, read)
+            }
+            if (total < 8) null else out.toByteArray()
+        }
+    }
+
+    private fun buildWasmConfig(glue: WasmGlue, wasmBytes: ByteArray): WasmConfig? {
+        val wasm = try {
+            NexusWasm.load(wasmBytes)
+        } catch (_: NexusWasm.WasmTrap) {
+            return null
+        }
+
+        if (wasm.exportType(glue.allocFn) != (1 to 1)) return null
+        if (wasm.exportType(glue.outLenFn) != (0 to 1)) return null
+        if (wasm.exportType(glue.freeFn) != (2 to 0)) return null
+        if (wasm.exportType(glue.encodeFn) != (2 to 1)) return null
+        if (wasm.exportType(glue.decodeFn) != (2 to 1)) return null
+
+        val imports = wasm.imports()
+        if (imports.isNotEmpty()) {
+            if (imports.size != 1) return null
+            if (imports[0] != (glue.csprngModule to glue.csprngName)) return null
+            if (wasm.importType(glue.csprngModule, glue.csprngName) != (2 to 0)) return null
+            wasm.setImportHandler(glue.csprngModule, glue.csprngName) { args ->
+                val len = args[1]
+                if (len < 0 || len > MAX_WASM_BYTES) {
+                    throw NexusWasm.WasmTrap("Invalid random length: $len")
+                }
+                val buf = ByteArray(len)
+                if (len > 0) secureRandom.nextBytes(buf)
+                wasm.writeBytes(args[0], buf)
+                null
+            }
+        }
+
+        val codec = LiveWasmCodec(
+            wasm = wasm,
+            allocFn = glue.allocFn,
+            encodeFn = glue.encodeFn,
+            decodeFn = glue.decodeFn,
+            outLenFn = glue.outLenFn,
+            freeFn = glue.freeFn,
+        )
+        val probeEncoded = codec.encode(PROBE_JSON)
+        if (probeEncoded.isEmpty() || codec.decode(probeEncoded) != PROBE_JSON) return null
+
+        val sha256 = MessageDigest.getInstance("SHA-256")
+            .digest(wasmBytes)
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        return WasmConfig(wasmPath = glue.wasmPath, sha256 = sha256, codec = codec)
+    }
+
+    private fun parseLegacyConfigFromChunk(js: String): StaticConfig? {
+        val markerIdx = js.indexOf(LEGACY_CODEC_MARKER)
         if (markerIdx < 0) return null
         val windowStart = (markerIdx - 1500).coerceAtLeast(0)
         val window = js.substring(windowStart, markerIdx)
@@ -229,7 +488,7 @@ internal object NexusCrypto {
         val wasm = runCatching { Base64.decode(wasmB64, Base64.DEFAULT) }.getOrNull() ?: return null
         val key = extractKeyFromWasm(wasm) ?: return null
 
-        return KeyConfig(version = version, aad = aad.toByteArray(Charsets.UTF_8), key = key)
+        return StaticConfig(version = version, aad = aad.toByteArray(Charsets.UTF_8), key = key)
     }
 
     private fun decodeCharCodes(raw: String): String? {
