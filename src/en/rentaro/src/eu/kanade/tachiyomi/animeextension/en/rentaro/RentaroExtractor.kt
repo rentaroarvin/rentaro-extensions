@@ -963,17 +963,21 @@ class RentaroExtractor(
             // Master playlists here carry up to 2160p plus several audio
             // renditions, so they are expanded: handed over whole the player
             // would offer one unselectable rendition.
-            val expanded = runCatching {
-                playlistUtils.extractFromHls(
-                    playlistUrl = playlist,
-                    videoNameGen = { variant ->
-                        cineJoyLabel(server, stream.id, variant, playlist, subtitles.size)
-                    },
-                    subtitleList = subtitles,
-                    masterHeaders = streamHeaders,
-                    videoHeaders = streamHeaders,
-                )
-            }.getOrDefault(emptyList())
+            val (masterContentType, expanded) = try {
+                client.newCall(GET(playlist, streamHeaders)).await().use { response ->
+                    response.header("Content-Type") to playlistUtils.extractFromHls(
+                        response = response,
+                        playlistUrl = playlist,
+                        headers = streamHeaders,
+                        videoNameGen = { variant ->
+                            cineJoyLabel(server, stream.id, variant, playlist, subtitles.size)
+                        },
+                        subtitleList = subtitles,
+                    )
+                }
+            } catch (_: IOException) {
+                null to emptyList()
+            }
 
             // A non-.m3u8 master can list a dead rendition alongside playable ones. Don't let
             // the highest-bitrate variant decide whether the entire server is shown.
@@ -987,14 +991,14 @@ class RentaroExtractor(
             }
             if (playable.isEmpty() && expanded.isNotEmpty()) return emptyList()
 
-            if (shouldKeepMasterPlaylist(playlist, null, playable)) {
+            if (shouldKeepMasterPlaylist(playlist, masterContentType, playable)) {
                 val top = playable.first()
                 return listOf(
                     Video(
-                        videoUrl = playlist,
+                        videoUrl = hlsHintedUrl(playlist) ?: playlist,
                         videoTitle = top.videoTitle,
                         headers = top.headers ?: streamHeaders,
-                        subtitleTracks = top.subtitleTracks,
+                        subtitleTracks = subtitles,
                     ),
                 )
             }
@@ -1328,24 +1332,28 @@ class RentaroExtractor(
         // The captured nebula.bright67.online requests carry no CineFlix Referer.
         val streamHeaders = headers
 
-        val expanded = runCatching {
-            playlistUtils.extractFromHls(
-                playlistUrl = playlist,
-                videoNameGen = { variant -> cineFlixLabel(variant, playlist, subtitles.size) },
-                subtitleList = subtitles,
-                masterHeaders = streamHeaders,
-                videoHeaders = streamHeaders,
-            )
-        }.getOrDefault(emptyList())
+        val (masterContentType, expanded) = try {
+            client.newCall(GET(playlist, streamHeaders)).await().use { response ->
+                response.header("Content-Type") to playlistUtils.extractFromHls(
+                    response = response,
+                    playlistUrl = playlist,
+                    headers = streamHeaders,
+                    videoNameGen = { variant -> cineFlixLabel(variant, playlist, subtitles.size) },
+                    subtitleList = subtitles,
+                )
+            }
+        } catch (_: IOException) {
+            null to emptyList()
+        }
 
-        if (shouldKeepMasterPlaylist(playlist, null, expanded)) {
+        if (shouldKeepMasterPlaylist(playlist, masterContentType, expanded)) {
             val top = expanded.first()
             return listOf(
                 Video(
-                    videoUrl = playlist,
+                    videoUrl = hlsHintedUrl(playlist) ?: playlist,
                     videoTitle = top.videoTitle,
                     headers = top.headers ?: streamHeaders,
-                    subtitleTracks = top.subtitleTracks,
+                    subtitleTracks = subtitles,
                 ),
             )
         }
@@ -2502,7 +2510,7 @@ class RentaroExtractor(
                             videoUrl = if (hinted) hlsHintedUrl(url) ?: url else url,
                             videoTitle = top.videoTitle,
                             headers = streamHeaders,
-                            subtitleTracks = top.subtitleTracks,
+                            subtitleTracks = subtitles,
                         ),
                     )
                 }
@@ -3869,15 +3877,13 @@ class RentaroExtractor(
 
             val url = sanitiseNexusUrl(rawUrl)
 
-            // These CDNs disagree about the Referer, so it is applied per host
+            // These CDNs disagree about Referer/Origin, so they are applied per host
             // rather than globally.
             //
             // Verified against the live API: the Cloudflare Worker hosts
-            // (StremFx, Lolly, Stvvid) answer 403 without it and 206 with it, a
-            // wrong value is rejected too, and Origin alone does not help.
-            // VidPi is the opposite — its segment host serves media bare and
-            // 403s once any Referer is present — so sending it unconditionally
-            // trades three broken providers for a different broken one.
+            // (StremFx, CastVid, Mahalala, Loa) require the site Referer and Loa
+            // (`loa.*.workers.dev`) also requires Origin, whereas non-worker hosts
+            // such as ZokoAnime (`hls.dramahot.top`) 403 when Origin is present.
             //
             // The worker subdomain rotates on every request
             // (mp4.shafer15c51d, mp4.gyimah15c2da, ...), so the registrable
@@ -3885,7 +3891,10 @@ class RentaroExtractor(
             // by the backend still overrides this.
             val videoHeaders = headers.newBuilder()
                 .apply {
-                    if (needsNexusReferer(url)) set("Referer", "$NEXUS_ORIGIN/")
+                    if (needsNexusReferer(url)) {
+                        set("Referer", "$NEXUS_ORIGIN/")
+                        set("Origin", NEXUS_ORIGIN)
+                    }
                     source.headers?.forEach { (name, value) -> set(name, value) }
                 }
                 .build()
@@ -5013,12 +5022,12 @@ class RentaroExtractor(
         /**
          * The VidFast servers queried, so no nested setting is needed.
          *
-         * Verified live on 18 December 2026 across movies, TV, anime, and K-Drama: vRapid delivers
-         * 4K/1080p HLS, Bravo delivers 1080p HLS, and vBlaze delivers 4K/1080p on select titles.
-         * Cobra returned HTML error bodies in place of media segments and Delta returned no sources,
-         * so both are left out.
+         * Verified live on 26 December 2026 across movies, TV, anime, and K-Drama: vRapid and
+         * vBlaze both deliver 4K/1080p/720p HLS across all 5 titles. Bravo and Delta returned
+         * 404 across all 5 titles, and Cobra returned 502 HTML error pages on TV/K-Drama, so all
+         * three are left out.
          */
-        private val VIDFAST_SERVERS = setOf("vRapid", "vBlaze", "Bravo")
+        private val VIDFAST_SERVERS = setOf("vRapid", "vBlaze")
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val CINEJOY_REQUEST_MEDIA_TYPE = "text/plain; charset=utf-8".toMediaType()
@@ -5027,24 +5036,23 @@ class RentaroExtractor(
         /**
          * Current CineJoy providers, from `https://api.wing.st/servers`.
          *
-         * The 27 November 2026 inventory advertises these four and marks each `ok`.
+         * The 26 December 2026 inventory advertises these four and marks each `ok`
+         * (`Lisbon` and `Sirius` were retired with 404; `Solara` returned and works 5/5).
          * Hard-coded so opening the settings screen never needs a network call.
          */
         val CINEJOY_SERVERS: List<String> = listOf(
             "Light",
-            "Lisbon",
             "Nebula",
-            "Sirius",
+            "Solara",
             "Polaris",
         )
 
         /**
-         * Sirius, Lisbon, and Polaris returned no playable streams in the 18-19 December 2026
-         * matrix checks (Lisbon returned 404 or dead-variant masters; Sirius returned 500; Polaris
-         * served 72B WebP placeholders on seg[0] and WebP/PNG-wrapped TS on seg[1]+). They remain
-         * selectable, but a server advertised as "ok" is not enough to enable it by default.
+         * Polaris served 72B WebP placeholders on seg[0] in the 26 December 2026 matrix checks.
+         * It remains selectable, but a server advertised as "ok" is not enough to enable it by
+         * default.
          */
-        val CINEJOY_OFFLINE_SERVERS: Set<String> = setOf("Lisbon", "Sirius", "Polaris")
+        val CINEJOY_OFFLINE_SERVERS: Set<String> = setOf("Polaris")
 
         val CINEJOY_SERVER_DEFAULT: Set<String> = CINEJOY_SERVERS.toSet() - CINEJOY_OFFLINE_SERVERS
 
@@ -5052,13 +5060,13 @@ class RentaroExtractor(
         fun migrateCineJoyServers(selected: Set<String>): Set<String> {
             if (selected.isEmpty()) return emptySet()
             val known = selected.intersect(CINEJOY_SERVERS.toSet())
-            val hadRetired = selected.any { it in setOf("Solara", "Athens", "Castle", "Sakura") }
+            val hadRetired = selected.any { it in setOf("Lisbon", "Sirius", "Athens", "Castle", "Sakura") }
             return if (hadRetired) known + CINEJOY_SERVER_DEFAULT else known
         }
 
         /** Entry labels for the CineJoy server preference, ordered as the list is. */
         fun cineJoyServerEntries(): List<String> = CINEJOY_SERVERS.map { server ->
-            val label = if (server in setOf("Light", "Lisbon", "Sirius")) "$server (US, 4K)" else "$server (US)"
+            val label = if (server == "Light") "$server (US, 4K)" else "$server (US)"
             if (server in CINEJOY_OFFLINE_SERVERS) "$label - no video when tested" else label
         }
 
@@ -5252,6 +5260,7 @@ class RentaroExtractor(
             NexusProvider("awsind", "AwsPly", 2),
             NexusProvider("streamflix", "StremFx", 4),
             NexusProvider("purstream", "PureWave", 4),
+            NexusProvider("hdplay", "Loa", 4),
             NexusProvider("vixolity", "Vixo", 0),
             NexusProvider("stvv", "Stvvid", 0),
             NexusProvider("k4khdhub", "4k-Hub", 4),
@@ -5275,6 +5284,7 @@ class RentaroExtractor(
             "mahalala", // Mahalala - 1080p HEVC DASH across movies, TV, anime, and K-Drama
             "streamflix", // StremFx - MKV across all 5 categories
             "purstream", // PureWave - HLS across TV and anime
+            "hdplay", // Loa - HLS across movies, TV, anime, and K-Drama
         ) + NEXUS_HUB_PROVIDERS
 
         /** Scrapers serving dead PNG placeholders, 404s, or PNG/BMP-wrapped TS segments when tested. */
@@ -5288,7 +5298,6 @@ class RentaroExtractor(
             "stvv",
             "filmyfly",
             "filmyfly-direct",
-            "zoko",
         )
 
         /** Multi-bill returns URLs, but both sampled movie/episode hosts failed DNS resolution. */

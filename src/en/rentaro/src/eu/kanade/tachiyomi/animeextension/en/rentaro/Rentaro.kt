@@ -986,6 +986,18 @@ class Rentaro :
             }.apply()
         }
 
+        // 26 December 2026: opt non-empty Art selections into hdplay (Loa) once; keep other
+        // choices, null, intentionally empty sets, and later manual opt-outs untouched.
+        if (!getBoolean(PREF_ART_HDPLAY_20261226_KEY, false)) {
+            val storedArt = getStringSet(PREF_NEXUS_PROVIDERS_KEY, null)
+            edit().apply {
+                if (!storedArt.isNullOrEmpty()) {
+                    putStringSet(PREF_NEXUS_PROVIDERS_KEY, storedArt + "hdplay")
+                }
+                putBoolean(PREF_ART_HDPLAY_20261226_KEY, true)
+            }.apply()
+        }
+
         // 19 December 2026: prune newly offline CineJoy servers (e.g. Polaris) once on upgraded
         // installs while leaving null, intentional empty sets, and later manual opt-ins untouched.
         if (!getBoolean(PREF_CINEJOY_OFFLINE_PRUNE_20261219_KEY, false)) {
@@ -1000,6 +1012,21 @@ class Rentaro :
             }.apply()
         }
 
+        // 26 December 2026: prune retired Jay/Lisbon and Sirius and opt non-empty selections into
+        // Solara once; null, intentional empty sets, and later manual changes stay untouched.
+        if (!getBoolean(PREF_CINEJOY_SOLARA_20261226_KEY, false)) {
+            val storedCineJoy = getStringSet(PREF_CINEJOY_SERVERS_KEY, null)
+            edit().apply {
+                if (!storedCineJoy.isNullOrEmpty()) {
+                    val synced = ((storedCineJoy - setOf("Lisbon", "Sirius")) + "Solara")
+                        .intersect(RentaroExtractor.CINEJOY_SERVERS.toSet())
+                        .ifEmpty { RentaroExtractor.CINEJOY_SERVER_DEFAULT }
+                    putStringSet(PREF_CINEJOY_SERVERS_KEY, synced)
+                }
+                putBoolean(PREF_CINEJOY_SOLARA_20261226_KEY, true)
+            }.apply()
+        }
+
         // 19 December 2026: prune Miro/Dallas once from existing installs now that it is off by
         // default; later manual re-enables are preserved because the marker is set once.
         if (!getBoolean(PREF_MIRO_DALLAS_PRUNE_20261219_KEY, false)) {
@@ -1011,6 +1038,20 @@ class Rentaro :
                     putStringSet(PREF_MIRO_PROVIDERS_KEY, prunedMiro)
                 }
                 putBoolean(PREF_MIRO_DALLAS_PRUNE_20261219_KEY, true)
+            }.apply()
+        }
+
+        // 26 December 2026: prune Miro/Phoenix once from existing installs now that it is off by
+        // default; later manual re-enables are preserved because the marker is set once.
+        if (!getBoolean(PREF_MIRO_PHOENIX_PRUNE_20261226_KEY, false)) {
+            val storedMiro = getStringSet(PREF_MIRO_PROVIDERS_KEY, null)
+            edit().apply {
+                if (storedMiro != null && "phoenix" in storedMiro) {
+                    val prunedMiro = (storedMiro - "phoenix")
+                        .ifEmpty { RentaroExtractor.MIRO_PROVIDER_DEFAULT }
+                    putStringSet(PREF_MIRO_PROVIDERS_KEY, prunedMiro)
+                }
+                putBoolean(PREF_MIRO_PHOENIX_PRUNE_20261226_KEY, true)
             }.apply()
         }
 
@@ -1296,11 +1337,20 @@ class Rentaro :
 
         private const val PREF_ART_HUB_OPT_IN_KEY = "pref_art_hub_opt_in"
 
+        /** One-shot opt-in for Art/hdplay (Loa) on existing non-empty selections (26 Dec 2026). */
+        private const val PREF_ART_HDPLAY_20261226_KEY = "pref_art_hdplay_20261226"
+
         /** One-shot pruning of newly offline CineJoy servers (e.g. Polaris) (19 Dec 2026). */
         private const val PREF_CINEJOY_OFFLINE_PRUNE_20261219_KEY = "pref_cinejoy_offline_prune_20261219"
 
+        /** One-shot pruning of retired Jay/Lisbon & Sirius and opt-in for Solara (26 Dec 2026). */
+        private const val PREF_CINEJOY_SOLARA_20261226_KEY = "pref_cinejoy_solara_20261226"
+
         /** One-shot pruning of Miro/Dallas after removing it from the default set (19 Dec 2026). */
         private const val PREF_MIRO_DALLAS_PRUNE_20261219_KEY = "pref_miro_dallas_prune_20261219"
+
+        /** One-shot pruning of Miro/Phoenix after removing it from the default set (26 Dec 2026). */
+        private const val PREF_MIRO_PHOENIX_PRUNE_20261226_KEY = "pref_miro_phoenix_prune_20261226"
 
         /**
          * One-shot marker for resetting the Art provider selection to the

@@ -113,13 +113,13 @@ internal object NexusCrypto {
         val freeFn: String,
     )
 
-    // Updated from live web.nxsha.app chunk 2w8iqhths941a.js + /k7v2m9qx.wasm (21 Dec 2026).
+    // Updated from live web.nxsha.app chunk /_next/static/chunks/19h8ebopls6am.js + /24cf4298479ae452.wasm (26 Dec 2026).
     // Earlier versions used CryptoJS AES-256-CBC and then inline libsodium WASM (v7);
     // the backend now uses standalone WASM v8 XChaCha20-Poly1305-IETF while still
     // answering HTTP 200 to stale/missing ?q= tokens.
     private const val DEFAULT_VERSION = "v8"
     private const val DEFAULT_AAD = "nxsha-route-token:v8"
-    private const val DEFAULT_KEY_HEX = "cc83d7f7d3bdf7f6dc36bfa194d93813efcc8c61411896f9dd2bf6c190e707d9"
+    private const val DEFAULT_KEY_HEX = "0eae2fd1e73b7e4dc549af030d3839b62c31dab1a9fa77e3f94e119a64659ef2"
 
     private const val KEY_SIZE = 32
     private const val NONCE_SIZE = 24

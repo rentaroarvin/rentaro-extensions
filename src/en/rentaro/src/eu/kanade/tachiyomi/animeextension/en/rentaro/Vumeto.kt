@@ -8,6 +8,7 @@ import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.network.await
 import keiyoushi.utils.bodyString
 import keiyoushi.utils.parallelCatchingFlatMap
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -97,16 +98,18 @@ internal class Vumeto(
         val challenge = AtomicReference<Throwable?>(null)
         val videos = providers.parallelCatchingFlatMap { provider ->
             try {
-                resolveProvider(
-                    playerOrigin = playerOrigin,
-                    provider = provider,
-                    tmdbId = tmdbId,
-                    season = season,
-                    episode = episode,
-                    isMovie = isMovie,
-                    apiHeaders = apiHeaders,
-                    subLimit = subLimit,
-                )
+                withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
+                    resolveProvider(
+                        playerOrigin = playerOrigin,
+                        provider = provider,
+                        tmdbId = tmdbId,
+                        season = season,
+                        episode = episode,
+                        isMovie = isMovie,
+                        apiHeaders = apiHeaders,
+                        subLimit = subLimit,
+                    )
+                }.orEmpty()
             } catch (e: IOException) {
                 if (e.isCloudflareChallengeError()) challenge.compareAndSet(null, e)
                 throw e
@@ -652,6 +655,7 @@ internal class Vumeto(
         private const val ANIEMBED_API_ORIGIN = "https://pp.animex.one"
         private const val HAKUNA_HOST = "hakunaymatata.com"
         private const val HAKUNA_UA = "okhttp/4.12.0"
+        private const val PROVIDER_TIMEOUT_MS = 14_000L
 
         private val NO_CACHE = CacheControl.Builder().noCache().noStore().build()
         private val HEVC_PATH_REGEX = Regex("""/(?:h265|hevc)/""", RegexOption.IGNORE_CASE)
@@ -666,6 +670,7 @@ internal class Vumeto(
          */
         private val DIRECT_PROVIDERS = listOf(
             VumetoProvider("stream-library", "Astra"),
+            // Removed from Vumeto's `data-providers` in Dec 2026; skipped when not advertised.
             VumetoProvider("cinelite-vault", "Vault", movieOnly = true),
             VumetoProvider("moviebox-0930", "Orion"),
             VumetoProvider("uwu", "Kumo"),

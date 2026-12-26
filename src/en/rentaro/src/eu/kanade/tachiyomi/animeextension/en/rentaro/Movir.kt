@@ -328,7 +328,7 @@ internal class Movir(
                 rawQuality.contains("hevc", ignoreCase = true) ||
                 rawQuality.contains("h265", ignoreCase = true)
 
-            val isDash = provider.id == "nashville" || ".mpd" in lower || "/fine/" in lower
+            val isDash = provider.id == "nashville" || ".mpd" in lower.substringBefore('?')
             if (isDash) {
                 val hinted = ensureDashFragment(mediaUrl)
                 return@parallelCatchingFlatMap listOf(
@@ -1117,7 +1117,7 @@ internal class Movir(
             MovirProvider("reno", "Reno", ProviderKind.VIDY),
             MovirProvider("oakland", "Oakland", ProviderKind.VIDY),
             MovirProvider("seattle", "Seattle", ProviderKind.VIDY),
-            MovirProvider("phoenix", "Phoenix", ProviderKind.VIDY),
+            MovirProvider("phoenix", "Phoenix", ProviderKind.VIDY, defaultEnabled = false, note = "offline upstream"),
             MovirProvider("moviebox", "MovieBox", ProviderKind.MOVIEBOX, note = "4K MKV / MP4 / HLS"),
             MovirProvider("movilax", "Movilax", ProviderKind.MOVILAX, note = "Direct HLS"),
             MovirProvider("bang", "Bang", ProviderKind.BANG, note = "In-app page"),
@@ -1126,7 +1126,7 @@ internal class Movir(
             MovirProvider("cinemaos", "Cinemaos", ProviderKind.CINEMAOS, note = "MP4 / HLS"),
             MovirProvider("portland", "Portland", ProviderKind.VIDY),
             MovirProvider("austin", "Austin", ProviderKind.VIDY, qualityFilter = "English", defaultEnabled = false, note = "no video when tested"),
-            MovirProvider("dallas", "Dallas", ProviderKind.VIDY, defaultEnabled = false, note = "offline upstream"),
+            MovirProvider("dallas", "Dallas", ProviderKind.VIDY, defaultEnabled = false, note = "retired upstream"),
             MovirProvider("munich", "Munich", ProviderKind.VIDY, audioLanguage = "German", queryLanguage = "german", defaultEnabled = false, note = "German audio"),
             MovirProvider("berlin", "Berlin", ProviderKind.VIDY, audioLanguage = "German", defaultEnabled = false, note = "German audio"),
             MovirProvider("paris", "Paris", ProviderKind.VIDY, audioLanguage = "French", defaultEnabled = false, note = "French audio"),

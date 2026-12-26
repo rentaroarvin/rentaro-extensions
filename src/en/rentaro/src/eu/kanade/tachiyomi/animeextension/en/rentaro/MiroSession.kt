@@ -321,6 +321,10 @@ internal object MiroSession {
      * here, the `x-cs-*` headers are added to the client's own requests, and each
      * reply is decoded with the page's `dr()`. Providers run concurrently, but the
      * two generators share `window.fetch`, so only that part is serialised.
+     *
+     * Note: `cinesrc.st` retired the `ACTION` provider-list server action (HTTP 404 as of
+     * Dec 2026; the only remaining `createServerReference` in its embed chunks is
+     * `getStreamUrl`), so `providers()` intentionally falls back to `FALLBACK`.
      */
     private const val LARI = "(function() {" +
         "  var root = document.documentElement;" +
